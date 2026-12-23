@@ -1,16 +1,32 @@
 /* ───────────── Now Playing Embed + Button Controls ───────────── */
 
-const { 
-  EmbedBuilder, 
-  ActionRowBuilder, 
-  ButtonBuilder, 
-  ButtonStyle, 
+const {
+  EmbedBuilder,
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
   StringSelectMenuBuilder,
-  StringSelectMenuOptionBuilder 
+  StringSelectMenuOptionBuilder
 } = require("discord.js");
 const { formatDuration } = require("./track-resolver");
 const { LOOP, LOOP_LABELS } = require("./queue-manager");
 const { getPresets } = require("./filters");
+
+// ─── Source metadata ───────────────────────────────────────────────────────
+
+const SOURCE_META = {
+  spotify:    { icon: "🟢", label: "Spotify",      color: 0x1DB954 },
+  youtube:    { icon: "▶️",  label: "YouTube",      color: 0xFF0000 },
+  soundcloud: { icon: "🟠", label: "SoundCloud",   color: 0xFF5500 },
+  applemusic: { icon: "🍎", label: "Apple Music",  color: 0xFC3C44 },
+  tidal:      { icon: "🌊", label: "Tidal",        color: 0x00FFFF },
+  bandcamp:   { icon: "📻", label: "Bandcamp",     color: 0x1DA0C3 },
+  local:      { icon: "📁", label: "Local File",   color: 0x7289DA },
+};
+
+function _getSourceMeta(sourceName) {
+  return SOURCE_META[sourceName?.toLowerCase()] ?? { icon: "🎵", label: "Web Stream", color: 0x5865F2 };
+}
 
 /**
  * Build a text progress bar.
@@ -67,7 +83,8 @@ function buildEmbed(queue) {
       iconURL: "https://cdn.discordapp.com/emojis/1071857438042984510.gif" 
     })
     .setTitle(track.title)
-    .setURL(track.uri || null)
+    .setURL(/^https?:\/\//i.test(track.uri || "") ? track.uri : null)
+
     .setDescription(
       `*"${quote}"*\n\n` +
       `${bar}\n` +
@@ -88,7 +105,7 @@ function buildEmbed(queue) {
   if (queue.tracks.length > 0) {
     const totalDuration = queue.getQueueDuration();
     const upNextStr = queue.tracks.slice(0, 3).map((t, i) =>
-      `\`${i + 1}.\` **[${_truncate(t.title, 40)}](${t.uri || ""})**`
+      `\`${i + 1}.\` **${_truncate(t.title, 40)}**`
     ).join("\n") + (queue.tracks.length > 3 ? `\n*... and ${queue.tracks.length - 3} more tracks*` : "");
     
     embed.addFields({ 
@@ -193,6 +210,7 @@ function buildButtons(queue) {
     );
 
   for (const [id, preset] of Object.entries(presets)) {
+    if (id === "clear") continue; // Already added manually above
     selectMenu.addOptions(
       new StringSelectMenuOptionBuilder()
         .setLabel(preset.label)
@@ -266,6 +284,8 @@ function _hslToHex(h, s, l) {
 
 function _getSourceName(sourceName) {
   switch (sourceName?.toLowerCase()) {
+    case "tidal":
+      return "🌊 Tidal";
     case "spotify":
       return "🟢 Spotify";
     case "soundcloud":

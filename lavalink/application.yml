@@ -19,7 +19,8 @@ lavalink:
       twitch: true
       vimeo: true
       http: true
-      local: false
+      local: true
+
     filters:
       volume: true
       equalizer: true

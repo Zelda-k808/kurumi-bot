@@ -152,6 +152,17 @@ const musicCommands = [
     ),
 
   new SlashCommandBuilder()
+    .setName("local")
+    .setDescription("Play a song from your local PC music library.")
+    .addStringOption((o) =>
+      o.setName("query").setDescription("File name or partial match (leave empty to list)").setRequired(false)
+    ),
+
+  new SlashCommandBuilder()
+    .setName("locallib")
+    .setDescription("List audio files in your local PC music library."),
+
+  new SlashCommandBuilder()
     .setName("musicchannel")
     .setDescription("Lock music commands to a specific text channel.")
     .addChannelOption((o) =>

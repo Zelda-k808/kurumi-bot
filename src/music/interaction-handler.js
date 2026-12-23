@@ -8,6 +8,9 @@ const { listPresets } = require("./filters");
 const lyricsClient = require("./lyrics-client");
 const { isReady } = require("./shoukaku-client");
 const { LOOP, LOOP_LABELS } = require("./queue-manager");
+const localLibrary = require("./local-library");
+const localWhitelist = require("./local-whitelist");
+
 
 const KURUMI_COLOR = 0xc0392b;
 
@@ -98,14 +101,16 @@ async function handlePlay(interaction) {
       const track = tracks[0];
       const embed = new EmbedBuilder()
         .setColor(KURUMI_COLOR)
-        .setDescription(`🎵 Queued **[${track.title}](${track.uri})** — ${trackResolver.formatDuration(track.duration)}, Master~`)
+        .setDescription(`🎵 Queued **${track.title}** — ${trackResolver.formatDuration(track.duration)}, Master~`)
         .setFooter({ text: `Position #${q.tracks.length} in queue` });
       if (track.artworkUrl) embed.setThumbnail(track.artworkUrl);
-      return interaction.editReply({ embeds: [embed] });
+      const { safeLinkButton, makeButtonRows } = require("../fm/utils");
+      const rows = makeButtonRows([safeLinkButton("Open Track", track.uri, "🔗")]);
+      return interaction.editReply({ embeds: [embed], ...(rows.length ? { components: rows } : {}) });
     }
   } catch (err) {
     console.error("[music] play error:", err);
-    return interaction.editReply({ content: "Something went wrong trying to play that, Master… Forgive me." });
+    return interaction.editReply({ content: `Something went wrong trying to play that, Master… (${String(err?.message || err).slice(0, 150)})` });
   }
 }
 
@@ -228,7 +233,7 @@ async function handleQueue(interaction) {
 
   let desc = "";
   if (q.current) {
-    desc += `**Now Playing:** [${q.current.title}](${q.current.uri}) — ${trackResolver.formatDuration(q.current.duration)}\n\n`;
+    desc += `**Now Playing:** **${q.current.title}** — ${trackResolver.formatDuration(q.current.duration)}\n\n`;
   }
 
   if (slice.length > 0) {
@@ -464,6 +469,78 @@ async function handlePlaylist(interaction) {
   }
 }
 
+async function handleLocal(interaction) {
+  if (!localWhitelist.isAllowed(interaction.user.id)) {
+    return interaction.reply({ content: "🔒 Sorry, only whitelisted users can access the local library, Master~", ephemeral: true });
+  }
+  if (!isReady()) return interaction.reply(kurumiMsg("Fufu… my music system isn't connected right now. Try again in a moment, Master~"));
+
+  const query = interaction.options.getString("query") || "";
+  if (!query.trim()) {
+    // No query → show the library listing
+    const { text } = localLibrary.formatList(20);
+    return interaction.reply({ content: text, ephemeral: true });
+  }
+
+  const voice = requireVoice(interaction);
+  if (!voice.ok) return interaction.reply(kurumiMsg(voice.text));
+
+  await interaction.deferReply();
+
+  try {
+    const { tracks, playlistName, source } = await localLibrary.tryResolve(
+      query, interaction.user.id, interaction.member?.displayName || interaction.user.username
+    );
+
+    if (!tracks.length) {
+      const { text: libText } = localLibrary.formatList(10);
+      return interaction.editReply({
+        content: `⚠️ No local file matched **"${query}"**, Master~\n\n${libText}`,
+      });
+    }
+
+    const guildId = interaction.guildId;
+    let q = queueManager.get(guildId);
+    if (!q || !q.player) {
+      q = queueManager.getOrCreate(guildId, interaction.channelId, voice.channel.id);
+      await q.connect();
+    }
+
+    const count = await q.enqueue(tracks, interaction);
+
+    if (count > 1 || playlistName) {
+      const embed = new EmbedBuilder()
+        .setColor(KURUMI_COLOR)
+        .setDescription(`📁 Queued **${count}** local file(s), Master~`)
+        .setFooter({ text: "Source: local PC" });
+      return interaction.editReply({ embeds: [embed] });
+    }
+
+    if (count === 1 && q.tracks.length === 0 && q.current === tracks[0]) {
+      return; // Now-playing embed already sent
+    }
+
+    const track = tracks[0];
+    const embed = new EmbedBuilder()
+      .setColor(KURUMI_COLOR)
+      .setDescription(`📁 Queued **${track.title}** from local library — ${trackResolver.formatDuration(track.duration)}, Master~`)
+      .setFooter({ text: `Position #${q.tracks.length} in queue • Source: local PC` });
+    return interaction.editReply({ embeds: [embed] });
+  } catch (err) {
+    console.error("[music] /local error:", err);
+    return interaction.editReply({ content: `Something went wrong loading that local file, Master… (${String(err?.message || err).slice(0, 150)})` });
+  }
+}
+
+async function handleLocalLib(interaction) {
+  if (!localWhitelist.isAllowed(interaction.user.id)) {
+    return interaction.reply({ content: "🔒 Sorry, only whitelisted users can view the local library, Master~", ephemeral: true });
+  }
+  const { text } = localLibrary.formatList(25);
+  return interaction.reply({ content: text, ephemeral: true });
+}
+
+
 async function handleDjRole(interaction) {
   if (!db) return interaction.reply(kurumiMsg("Configuration system not available."));
   const role = interaction.options.getRole("role");
@@ -506,7 +583,10 @@ const MUSIC_COMMANDS = {
   playlist: handlePlaylist,
   djrole: handleDjRole,
   musicchannel: handleMusicChannel,
+  local: handleLocal,
+  locallib: handleLocalLib,
 };
+
 
 /**
  * Handle a music slash command interaction.
@@ -638,7 +718,7 @@ async function handleMusicButton(interaction) {
 
         let desc = "";
         if (q.current) {
-          desc += `**Now Playing:** [${q.current.title}](${q.current.uri})\n\n`;
+          desc += `**Now Playing:** **${q.current.title}**\n\n`;
         }
 
         if (slice.length > 0) {

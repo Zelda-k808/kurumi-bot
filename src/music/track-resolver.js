@@ -8,6 +8,7 @@ const URL_PATTERNS = {
   spotify: /open\.spotify\.com\//i,
   soundcloud: /soundcloud\.com\//i,
   applemusic: /music\.apple\.com\//i,
+  tidal: /tidal\.com\//i,
   deezer: /deezer\.com\//i,
   bandcamp: /bandcamp\.com\//i,
   twitch: /twitch\.tv\//i,
@@ -73,6 +74,15 @@ function formatDuration(ms) {
 }
 
 /**
+ * Check if a Lavalink resolve result has usable tracks.
+ */
+function hasResults(result) {
+  if (!result || result.loadType === "empty" || result.loadType === "error") return false;
+  if (result.loadType === "search" && (!result.data || result.data.length === 0)) return false;
+  return true;
+}
+
+/**
  * Resolve a user query into an array of normalized tracks.
  * @param {string} query — URL or search text
  * @param {string} requesterId — Discord user ID
@@ -83,33 +93,69 @@ async function resolve(query, requesterId, requesterName) {
   const node = getNode();
   const trimmed = query.trim();
 
+  if (!isUrl(trimmed)) {
+    try {
+      const localLibrary = require("./local-library");
+      const local = await localLibrary.tryResolve(trimmed, requesterId, requesterName);
+      if (local.tracks.length) return local;
+    } catch (err) {
+      console.warn("[music] local library:", err.message || err);
+    }
+  }
+
   if (isUrl(trimmed)) {
     const source = detectSource(trimmed);
     const result = await node.rest.resolve(trimmed);
-    if (!result || result.loadType === "empty" || result.loadType === "error") {
+    if (!hasResults(result)) {
       return { tracks: [], playlistName: null, source };
     }
     return processResult(result, requesterId, requesterName, source, trimmed);
   }
 
-  // 1. Try SoundCloud Search
-  let result = await node.rest.resolve(`scsearch:${trimmed}`);
-  if (result && result.loadType !== "empty" && result.loadType !== "error" && result.data && result.data.length > 0) {
-    return processResult(result, requesterId, requesterName, "soundcloud", trimmed);
+  // ── Search chain: Tidal → SoundCloud → Spotify → Apple Music ──
+
+  // 1. Primary: Tidal Search
+  try {
+    const result = await node.rest.resolve(`tdsearch:${trimmed}`);
+    if (hasResults(result)) {
+      console.log(`[music] Tidal search hit for "${trimmed}"`);
+      return processResult(result, requesterId, requesterName, "tidal", trimmed);
+    }
+  } catch (err) {
+    console.warn(`[music] Tidal search failed for "${trimmed}":`, err.message || err);
   }
 
-  // 2. Fallback: Try Spotify Search
-  console.log(`[music] SoundCloud search empty/error for "${trimmed}" — trying Spotify fallback…`);
-  result = await node.rest.resolve(`spsearch:${trimmed}`);
-  if (result && result.loadType !== "empty" && result.loadType !== "error" && result.data && result.data.length > 0) {
-    return processResult(result, requesterId, requesterName, "spotify", trimmed);
+  // 2. Fallback: SoundCloud Search
+  console.log(`[music] Tidal search empty for "${trimmed}" — trying SoundCloud fallback…`);
+  try {
+    const result = await node.rest.resolve(`scsearch:${trimmed}`);
+    if (hasResults(result)) {
+      return processResult(result, requesterId, requesterName, "soundcloud", trimmed);
+    }
+  } catch (err) {
+    console.warn(`[music] SoundCloud search failed for "${trimmed}":`, err.message || err);
   }
 
-  // 3. Fallback: Try Apple Music Search
-  console.log(`[music] Spotify search empty/error for "${trimmed}" — trying Apple Music fallback…`);
-  result = await node.rest.resolve(`amsearch:${trimmed}`);
-  if (result && result.loadType !== "empty" && result.loadType !== "error" && result.data && result.data.length > 0) {
-    return processResult(result, requesterId, requesterName, "applemusic", trimmed);
+  // 3. Fallback: Spotify Search
+  console.log(`[music] SoundCloud search empty for "${trimmed}" — trying Spotify fallback…`);
+  try {
+    const result = await node.rest.resolve(`spsearch:${trimmed}`);
+    if (hasResults(result)) {
+      return processResult(result, requesterId, requesterName, "spotify", trimmed);
+    }
+  } catch (err) {
+    console.warn(`[music] Spotify search failed for "${trimmed}":`, err.message || err);
+  }
+
+  // 4. Fallback: Apple Music Search
+  console.log(`[music] Spotify search empty for "${trimmed}" — trying Apple Music fallback…`);
+  try {
+    const result = await node.rest.resolve(`amsearch:${trimmed}`);
+    if (hasResults(result)) {
+      return processResult(result, requesterId, requesterName, "applemusic", trimmed);
+    }
+  } catch (err) {
+    console.warn(`[music] Apple Music search failed for "${trimmed}":`, err.message || err);
   }
 
   // All searches failed
@@ -203,4 +249,4 @@ function processResult(result, requesterId, requesterName, source, originalQuery
   }
 }
 
-module.exports = { resolve, formatDuration, normalizeTrack, isUrl, detectSource };
+module.exports = { resolve, formatDuration, normalizeTrack, isUrl, detectSource, hasResults, processResult };

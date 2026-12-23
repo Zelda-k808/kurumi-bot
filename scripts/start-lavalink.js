@@ -11,6 +11,11 @@ const path = require("path");
 const fs = require("fs");
 const http = require("http");
 
+// Load .env so Lavalink gets TIDAL_TOKEN, SPOTIFY_CLIENT_ID, etc.
+if (!process.env.RENDER) {
+  require("dotenv").config({ path: path.join(__dirname, "..", ".env"), override: false });
+}
+
 const LAVALINK_DIR = path.join(__dirname, "..", "lavalink");
 const JAR_PATH = path.join(LAVALINK_DIR, "Lavalink.jar");
 const READY_TIMEOUT_MS = 60_000;
@@ -62,6 +67,7 @@ async function main() {
   ], {
     cwd: LAVALINK_DIR,
     stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env },
   });
 
   // Prefix Lavalink output

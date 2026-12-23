@@ -9,9 +9,20 @@ function setDb(database) {
   db = database;
 }
 
+/** @type {(guildId: string) => Promise<void> | void} */
+let voiceHandoff = async () => {};
+function setVoiceHandoff(fn) {
+  if (typeof fn === "function") voiceHandoff = fn;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 const { getShoukaku, getNode } = require("./shoukaku-client");
 const trackResolver = require("./track-resolver");
 const { getPreset } = require("./filters");
+const sessionMemory = require("./session-memory");
 
 const DEFAULT_VOLUME = parseInt(process.env.MUSIC_DEFAULT_VOLUME, 10) || 80;
 const IDLE_TIMEOUT_MS = parseInt(process.env.MUSIC_IDLE_TIMEOUT_MS, 10) || 300_000;
@@ -63,14 +74,19 @@ class GuildQueue {
     this.skipVotes = new Set();
     /** Flag to prevent concurrent playNext calls */
     this.isPlayingNext = false;
+    this.lastPositionMs = 0;
+    this.explicitLeave = false;
+    this._rejoinTimer = null;
+    this._rejoinTries = 0;
+    this._rejoining = false;
   }
 
   /** Connect to voice and create a Lavalink player. */
-  async connect() {
+  async connect(options = {}) {
     const sk = getShoukaku();
+    const resume = options.resume === true;
 
-    // Load settings from DB if available
-    if (db) {
+    if (!resume && db) {
       try {
         const settings = await db.getMusicSettings(this.guildId);
         if (settings) {
@@ -84,17 +100,45 @@ class GuildQueue {
       }
     }
 
-    this.player = await sk.joinVoiceChannel({
-      guildId: this.guildId,
-      channelId: this.voiceChannelId,
-      shardId: 0,
-      deaf: true,
-    });
+    this.explicitLeave = false;
 
-    // Apply default volume
+    try {
+      await voiceHandoff(this.guildId);
+    } catch (err) {
+      console.warn(`[music] voice handoff failed: ${err.message || err}`);
+    }
+
+    try {
+      if (sk.players.get(this.guildId) || sk.connections.get(this.guildId)) {
+        console.log(`[music] Cleaning up stale player/connection for guild ${this.guildId}`);
+        await sk.leaveVoiceChannel(this.guildId);
+        await sleep(400);
+      }
+    } catch (_) {}
+
+    const guild = discordClient?.guilds.cache.get(this.guildId);
+    const shardId = typeof guild?.shardId === "number" ? guild.shardId : 0;
+
+    try {
+      this.player = await sk.joinVoiceChannel({
+        guildId: this.guildId,
+        channelId: this.voiceChannelId,
+        shardId,
+        deaf: true,
+        mute: false,
+      });
+    } catch (err) {
+      try {
+        await sk.leaveVoiceChannel(this.guildId);
+      } catch (_) {}
+      try {
+        await voiceHandoff(this.guildId);
+      } catch (_) {}
+      throw err;
+    }
+
     await this.player.setGlobalVolume(this.volume);
 
-    // Apply active filter if any
     if (this.activeFilter) {
       const preset = getPreset(this.activeFilter);
       if (preset) {
@@ -102,25 +146,38 @@ class GuildQueue {
       }
     }
 
-    // Track start event
-    this.player.on("start", async (data) => {
+    this._attachPlayerEvents();
+    this._clearIdleTimer();
+    sessionMemory.remember(this, resume ? "rejoined" : "connected");
+  }
+
+  _attachPlayerEvents() {
+    if (!this.player) return;
+    this.player.removeAllListeners();
+
+    this.player.on("update", (json) => {
+      const pos = json?.state?.position;
+      if (typeof pos === "number") this.lastPositionMs = pos;
+    });
+
+    this.player.on("start", () => {
       console.log(`[music] Track started event for ${this.guildId}: ${this.current?.title}`);
       this.isPlayingNext = false;
       this._startUpdateInterval();
+      sessionMemory.remember(this, "playing");
       if (this.onTrackStart) this.onTrackStart(this);
     });
 
-    // Track end event
     this.player.on("end", async (data) => {
       console.log(`[music] Shoukaku track end event for guild ${this.guildId}: reason=${data.reason}`);
-      if (data.reason === "replaced" || data.reason === "cleanup") return; // Ignore replaced / session cleanup
-      
+      if (data.reason === "replaced" || data.reason === "cleanup") return;
+
       this.isPlayingNext = false;
       if (data.reason === "loadFailed") {
         console.error(`[music] Track load failed in guild ${this.guildId}`);
         if (discordClient && this.textChannelId && this.current) {
           try {
-            const channel = discordClient.channels.cache.get(this.textChannelId) || 
+            const channel = discordClient.channels.cache.get(this.textChannelId) ||
                             await discordClient.channels.fetch(this.textChannelId).catch(() => null);
             if (channel) {
               await channel.send(`❌ Failed to play **${this.current.title}**. Skipping to next...`).catch(() => null);
@@ -132,7 +189,6 @@ class GuildQueue {
       await this._handleTrackEnd();
     });
 
-    // Track stuck / exception
     this.player.on("stuck", (data) => {
       console.warn(`[music] Track stuck in guild ${this.guildId}:`, data);
       this.isPlayingNext = false;
@@ -142,24 +198,95 @@ class GuildQueue {
     this.player.on("exception", (data) => {
       console.error(`[music] Track exception in guild ${this.guildId}:`, data);
       this.isPlayingNext = false;
-      // Don't notify twice if end also fires
-      // if (this.onTrackError) this.onTrackError(this, data);
       this._handleTrackEnd().catch(console.error);
     });
 
     this.player.on("closed", (data) => {
-      console.warn(`[music] Voice connection closed in guild ${this.guildId}:`, data);
-      this.disconnect().catch(console.error);
+      console.warn(`[music] Voice connection closed in guild ${this.guildId}: code=${data.code} byRemote=${data.byRemote}`);
+      if (this._disconnecting || this.explicitLeave) return;
+      sessionMemory.remember(this, "voice_closed");
+      this.player = null;
+      this._scheduleRejoin();
     });
+  }
 
-    this._clearIdleTimer();
+  handleBotVoiceState(oldChannelId, newChannelId) {
+    if (this.explicitLeave || this._disconnecting) return;
+
+    if (oldChannelId && newChannelId && oldChannelId !== newChannelId) {
+      this.voiceChannelId = newChannelId;
+      sessionMemory.remember(this, "moved");
+      if (!this.player) this._scheduleRejoin();
+      return;
+    }
+
+    if (oldChannelId && !newChannelId) {
+      sessionMemory.remember(this, "dropped");
+      this._scheduleRejoin();
+    }
+  }
+
+  _scheduleRejoin() {
+    if (this.explicitLeave || this._disconnecting) return;
+    if (!this.current && !this.tracks.length && !this.stay247) return;
+    if (this._rejoinTimer) clearTimeout(this._rejoinTimer);
+    const delay = Math.min(12_000, 1500 + this._rejoinTries * 1500);
+    this._rejoinTimer = setTimeout(() => {
+      this._rejoinTimer = null;
+      this._rejoinAndResume().catch((err) => {
+        console.warn(`[music] rejoin failed: ${err.message || err}`);
+      });
+    }, delay);
+  }
+
+  async _rejoinAndResume() {
+    if (this.explicitLeave || this._disconnecting || this._rejoining) return;
+    this._rejoining = true;
+    this._rejoinTries += 1;
+    try {
+      const guild = discordClient?.guilds.cache.get(this.guildId);
+      const me = guild?.members.me;
+      if (me?.voice?.channelId) this.voiceChannelId = me.voice.channelId;
+      if (!this.voiceChannelId) {
+        if (this._rejoinTries < 8) this._scheduleRejoin();
+        return;
+      }
+
+      await this.connect({ resume: true });
+      this._rejoinTries = 0;
+
+      if (this.current?.encoded) {
+        this.isPlayingNext = false;
+        await this.player.playTrack({
+          track: { encoded: this.current.encoded },
+          position: Math.max(0, this.lastPositionMs || 0),
+          paused: this.paused,
+        });
+      }
+      sessionMemory.remember(this, "rejoined");
+      console.log(`[music] Rejoined voice in guild ${this.guildId}`);
+    } catch (err) {
+      if (this._rejoinTries < 8) this._scheduleRejoin();
+      throw err;
+    } finally {
+      this._rejoining = false;
+    }
   }
 
   /** Disconnect from voice and clean up. */
-  async disconnect() {
+  async disconnect(options = {}) {
+    const wipe = options.wipe !== false;
+    const explicit = options.explicit === true;
+    if (this._disconnecting) return;
+    this._disconnecting = true;
+    this.explicitLeave = explicit || wipe;
+    if (this._rejoinTimer) {
+      clearTimeout(this._rejoinTimer);
+      this._rejoinTimer = null;
+    }
     this._clearIdleTimer();
     this._clearUpdateInterval();
-    if (this.nowPlayingMessage) {
+    if (wipe && this.nowPlayingMessage) {
       try {
         await this.nowPlayingMessage.delete();
       } catch (_) {}
@@ -172,11 +299,17 @@ class GuildQueue {
       } catch (_) {}
       this.player = null;
     }
-    this.tracks = [];
-    this.current = null;
-    this.paused = false;
-    this.nowPlayingMessage = null;
-    queues.delete(this.guildId);
+    if (wipe) {
+      sessionMemory.clear(this.guildId);
+      this.tracks = [];
+      this.current = null;
+      this.paused = false;
+      this.nowPlayingMessage = null;
+      queues.delete(this.guildId);
+    } else {
+      sessionMemory.remember(this, "detached");
+    }
+    this._disconnecting = false;
   }
 
   /**
@@ -445,6 +578,12 @@ class GuildQueue {
       db.logMusicPlay(this.guildId, next.requesterId, next).catch(console.error);
     }
 
+    // Auto-scrobble to FM history (and connected Last.fm / ListenBrainz accounts)
+    try {
+      const fmScrobbler = require("../fm/scrobbler");
+      fmScrobbler.onBotTrackPlay(discordClient, this.guildId, this.voiceChannelId, next).catch(() => {});
+    } catch (_) {}
+
     await this.player.playTrack({ track: { encoded: next.encoded } });
     
     // Immediate trigger for the embed
@@ -664,6 +803,7 @@ module.exports = {
   getAll,
   setClient,
   setDb,
+  setVoiceHandoff,
   GuildQueue,
   LOOP,
   LOOP_LABELS,

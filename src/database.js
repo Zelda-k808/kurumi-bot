@@ -169,6 +169,14 @@ async function init() {
       active_filter     TEXT
     )`,
   ], "write");
+
+  // ── Migrations — add columns that may be missing on existing tables ──
+  const migrations = [
+    `ALTER TABLE music_settings ADD COLUMN active_filter TEXT`,
+  ];
+  for (const sql of migrations) {
+    try { await run(sql); } catch (_) { /* column already exists — fine */ }
+  }
 }
 
 /* ───────────── Users ───────────── */

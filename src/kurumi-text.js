@@ -5,8 +5,9 @@ const VOICE = new Set(["join", "leave", "status", "ping"]);
 
 const MUSIC_SIMPLE = new Set([
   "skip", "stop", "pause", "resume", "np", "nowplaying",
-  "shuffle", "loop", "clear", "autoplay", "247",
+  "shuffle", "loop", "clear", "autoplay", "247", "locallib",
 ]);
+
 
 const KURUMI_HELP =
   "**Kurumi text commands** (message must **start** with `kurumi` — any caps):\n" +
@@ -15,10 +16,14 @@ const KURUMI_HELP =
   "`kurumi wordle stats` · `kurumi wordle share` · `kurumi wordle hardmode` · `kurumi wordle colorblind` · `kurumi wordle giveup`\n" +
   "`kurumi daily guess <word>` · `kurumi daily status` · `kurumi daily leaderboard`\n" +
   "`kurumi leaderboard` · `kurumi rank` — voice XP leaderboard (100 XP/min in VC)\n" +
+  "**Pinterest:** `kurumi pinterest <query>` — search Pinterest and browse images with ◀ ▶ reactions\n" +
   "**Music:** `kurumi play <query>` · `kurumi skip` · `kurumi stop` · `kurumi pause` · `kurumi resume`\n" +
   "`kurumi np` · `kurumi queue` · `kurumi volume <0-100>` · `kurumi shuffle` · `kurumi loop`\n" +
   "`kurumi filter <name>` · `kurumi lyrics` · `kurumi playlist save/load/list/delete <name>`\n" +
+  "**Local PC music:** `kurumi local <filename>` · `kurumi locallib` — play or list files from your PC library\n" +
+  "**Scrobble / .fmbot (`kuru` prefix):** `kuru fm` · `kuru recent` · `kuru wk` · `kuru taste` · `kuru crowns` · `/import` · `/fmaccount` · `/fmhelp`\n" +
   "chat: **`kurumi hi`** etc. · `kurumi help` — this list";
+
 
 /**
  * @param {string} content
@@ -73,9 +78,19 @@ function parseKurumiLine(content) {
     return { type: "unknown_command" };
   }
 
+  // ──── Pinterest image search ────
+  if ((/^pint(?:e?r(?:e?st|es)?)$/i.test(head) || head === "pin") && tokens.length >= 2) {
+    return { type: "pinterest", query: tokens.slice(1).join(" ") };
+  }
+
   // ──── Music commands ────
   if (head === "play" && tokens.length >= 2) {
     return { type: "music", cmd: "play", query: tokens.slice(1).join(" ") };
+  }
+
+  if (head === "local") {
+    const query = tokens.length >= 2 ? tokens.slice(1).join(" ") : "";
+    return { type: "music", cmd: "local", query };
   }
 
   if (head === "queue" || head === "q") {
@@ -149,6 +164,8 @@ function parseKurumiLine(content) {
     head !== "volume" && head !== "vol" && head !== "seek" &&
     head !== "filter" && head !== "lyrics" && head !== "remove" &&
     head !== "move" && head !== "playlist" && head !== "pl" &&
+    head !== "local" && head !== "locallib" &&
+    !/^pint(?:e?r(?:e?st|es)?)$/i.test(head) && head !== "pin" &&
     !/^(hi|hey|hello|yo|sup|gm|gn|morning|bye|goodbye|cya|thanks|thank|thx)$/i.test(head)
   ) {
     return { type: "unknown_command" };

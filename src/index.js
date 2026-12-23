@@ -34,7 +34,12 @@ const {
   REST,
   Routes,
   ChannelType,
-  PermissionFlagsBits
+  PermissionFlagsBits,
+  EmbedBuilder,
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  ComponentType
 } = require("discord.js");
 const {
   joinVoiceChannel,
@@ -53,6 +58,7 @@ const kurumiLeaderboard = require("./kurumi-leaderboard");
 const chatContext = require("./chat-context");
 const chatResearch = require("./chat-research");
 const failover = require("./failover");
+const pinterest = require("./pinterest-search");
 
 /* ───────────── Music system ───────────── */
 const shoukakuClient = require("./music/shoukaku-client");
@@ -63,6 +69,13 @@ const { buildNowPlaying } = require("./music/now-playing");
 const musicTrackResolver = require("./music/track-resolver");
 const { getPreset: getMusicFilter } = require("./music/filters");
 const musicLyrics = require("./music/lyrics-client");
+const { handleAudioAttachment } = require("./music/attachment-handler");
+const localWhitelist = require("./music/local-whitelist");
+
+/* ───────────── FM / Scrobbling / .fmbot system ───────────── */
+const fm = require("./fm");
+
+
 
 const guildConnections = new Map();
 /** guildId → voice channel id to rejoin after drops (cleared on /leave). */
@@ -84,13 +97,8 @@ if (process.env.DEBUG_BOT_ENV === "1") {
 }
 
 function startKeepAliveHttp() {
-  const rawPort = process.env.PORT;
-  if (!rawPort) {
-    if (process.env.RENDER) {
-      console.warn("PORT unset; HTTP keep-alive disabled.");
-    }
-    return null;
-  }
+  const rawPort = process.env.PORT || process.env.OAUTH_PORT || "3000";
+  const isDefaultLocalPort = !process.env.PORT && !process.env.OAUTH_PORT;
 
   const port = Number.parseInt(rawPort, 10);
   if (!Number.isFinite(port) || port <= 0) {
@@ -147,16 +155,35 @@ function startKeepAliveHttp() {
       return;
     }
 
+    // ── OAuth callbacks (Last.fm & Spotify) ──
+    if (path.startsWith("/oauth/")) {
+      fm.handleOAuthRequest(req, res, path)
+        .then((handled) => {
+          if (!handled && !res.headersSent) res.writeHead(404).end();
+        })
+        .catch((err) => {
+          console.error("[fm oauth]", err);
+          if (!res.headersSent) res.writeHead(500).end("OAuth error");
+        });
+      return;
+    }
+
     res.writeHead(404).end();
   });
 
   server.on("error", (err) => {
+    if (isDefaultLocalPort && err.code === "EADDRINUSE") {
+      console.warn(`[http] default OAuth port ${port} already in use — set OAUTH_PORT in .env if needed.`);
+      return;
+    }
     console.error("HTTP server error:", err);
     process.exit(1);
   });
 
-  server.listen(port, "0.0.0.0", () => {
-    console.log(`HTTP keep-alive 0.0.0.0:${port} (GET / /ping /failover-status, POST /heartbeat)`);
+  const bindHost = process.env.PORT ? "0.0.0.0" : "127.0.0.1";
+  server.listen(port, bindHost, () => {
+    process.env.ACTIVE_HTTP_PORT = String(port);
+    console.log(`HTTP server ${bindHost}:${port} (GET / /ping /failover-status /oauth/*, POST /heartbeat)`);
   });
 
   return server;
@@ -340,7 +367,7 @@ const commandData = [
         .setDescription("Show one member's rank card instead of the top list")
         .setRequired(false)
     )
-].map((c) => c.toJSON()).concat(musicCommandData);
+].map((c) => c.toJSON()).concat(musicCommandData, fm.fmCommandData);
 
 function parseGuildIds(raw) {
   if (!raw || typeof raw !== "string") return [];
@@ -433,6 +460,7 @@ async function establishMutedConnection(guildId, channelId) {
 function startVoiceHealthLoop() {
   setInterval(() => {
     for (const [guildId, channelId] of guildVoiceTargets) {
+      if (musicQueue.get(guildId)?.player) continue;
       const connection = guildConnections.get(guildId);
       if (!connection || connection.state.status === VoiceConnectionStatus.Destroyed) {
         establishMutedConnection(guildId, channelId).catch((err) => {
@@ -442,6 +470,30 @@ function startVoiceHealthLoop() {
     }
   }, VOICE_HEALTH_INTERVAL_MS);
 }
+
+/** Tear down muted /join so Lavalink can own the voice session. */
+async function releaseVoiceForMusic(guildId) {
+  guildVoiceTargets.delete(guildId);
+  const existing = guildConnections.get(guildId);
+  if (existing) {
+    try {
+      existing.destroy();
+    } catch (_) {}
+    guildConnections.delete(guildId);
+  }
+  const guild = client.guilds.cache.get(guildId);
+  const me = guild?.members.me;
+  if (me?.voice?.channelId) {
+    try {
+      await me.voice.disconnect();
+    } catch (err) {
+      console.warn(`[music] force leave failed: ${err.message || err}`);
+    }
+    await new Promise((r) => setTimeout(r, 750));
+  }
+}
+
+musicQueue.setVoiceHandoff(releaseVoiceForMusic);
 
 /** @param {import("discord.js").GuildMember | null | undefined} member */
 async function voiceJoinFromMember(member) {
@@ -537,6 +589,7 @@ client.once("ready", async () => {
     console.error("Command registration failed:", err);
   }
   await db.init();
+  await fm.init(client, db).catch((e) => console.error("[fm] init", e));
   wordle.loadWordList().catch((e) => console.error("[wordle] loadWordList", e));
   startVoiceHealthLoop();
   setInterval(() => {
@@ -576,7 +629,76 @@ client.once("ready", async () => {
       }
     }
   }, 60_000);
+
+  /* ── Session restore: rejoin + resume any session that was active before a crash/disconnect ── */
+  // Wait for Lavalink to connect before attempting restore (it needs ~5-8 seconds post-ready)
+  const sessionMemory = require("./music/session-memory");
+  setTimeout(async () => {
+    const toRestore = sessionMemory.restoreAll();
+    if (!toRestore.length) return;
+    console.log(`[music] Attempting to restore ${toRestore.length} session(s) from memory…`);
+    for (const { guildId, snap } of toRestore) {
+      try {
+        if (!snap.voiceChannelId || !snap.current?.encoded) continue;
+
+        // Check the guild is accessible
+        const guild = client.guilds.cache.get(guildId);
+        if (!guild) { console.warn(`[music] restore: guild ${guildId} not in cache, skipping`); continue; }
+
+        // Check the voice channel still exists
+        const vc = guild.channels.cache.get(snap.voiceChannelId) ||
+                    await guild.channels.fetch(snap.voiceChannelId).catch(() => null);
+        if (!vc) { console.warn(`[music] restore: voice channel ${snap.voiceChannelId} gone, skipping`); continue; }
+
+        const { isReady: isLavaReady } = require("./music/shoukaku-client");
+        if (!isLavaReady()) { console.warn("[music] restore: Lavalink not ready yet, skipping"); break; }
+
+        console.log(`[music] Restoring session for guild ${guildId} — was playing "${snap.current.title}"`);
+
+        const q = musicQueue.getOrCreate(guildId, snap.textChannelId, snap.voiceChannelId);
+        q.volume = snap.volume ?? 80;
+        q.loop = snap.loop ?? 0;
+        q.stay247 = snap.stay247 ?? false;
+        q.current = snap.current;
+        q.previous = snap.previous || null;
+        q.tracks = snap.tracks || [];
+        q.paused = snap.paused ?? false;
+        q.lastPositionMs = snap.lastPositionMs || 0;
+
+        await q.connect({ resume: true });
+
+        // Resume from last known position
+        await q.player.playTrack({
+          track: { encoded: snap.current.encoded },
+          position: Math.max(0, snap.lastPositionMs || 0),
+          paused: snap.paused || false,
+        });
+
+        // Notify the text channel about the restore
+        if (snap.textChannelId) {
+          const textCh = client.channels.cache.get(snap.textChannelId) ||
+                         await client.channels.fetch(snap.textChannelId).catch(() => null);
+          if (textCh) {
+            const pos = Math.floor((snap.lastPositionMs || 0) / 1000);
+            const mm = Math.floor(pos / 60);
+            const ss = String(pos % 60).padStart(2, "0");
+            await textCh.send(
+              `🔁 I'm back, Master! Resuming **${snap.current.title}** from **${mm}:${ss}**` +
+              (snap.tracks.length ? ` · ${snap.tracks.length} track(s) still queued` : "") +
+              ` _(reconnect restore)_`
+            ).catch(() => {});
+          }
+        }
+
+        sessionMemory.remember(q, "restored");
+        console.log(`[music] Session restored for guild ${guildId}`);
+      } catch (err) {
+        console.warn(`[music] restore failed for guild ${guildId}:`, err.message || err);
+      }
+    }
+  }, 8000); // 8s delay to let Lavalink handshake complete
 });
+
 
 /* ───────────── Sticky conversation + Wordle shorthand ───────────── */
 const activeConversations = new Map();
@@ -696,9 +818,11 @@ async function handleMusicTextCommand(message, parsed, replyOpts) {
   }
 
   // Commands that need voice channel
-  if (cmd === "play" || cmd === "247") {
+  if (cmd === "play" || cmd === "local" || cmd === "247") {
     const vc = message.member?.voice?.channel;
-    if (!vc) {
+
+    // locallib doesn't need voice
+    if (!vc && cmd !== "locallib") {
       await message.reply({ content: "You need to be in a voice channel, Master~", ...replyOpts });
       return;
     }
@@ -725,6 +849,80 @@ async function handleMusicTextCommand(message, parsed, replyOpts) {
       return;
     }
 
+    if (cmd === "local") {
+      // Whitelist management: kurumi local whitelist add/remove/list
+      if (parsed.query?.trim().toLowerCase().startsWith("whitelist")) {
+        const parts = (parsed.query || "").trim().split(/\s+/);
+        const sub   = (parts[1] || "").toLowerCase();
+        const isAdmin = message.member?.permissions?.has("Administrator") || message.member?.permissions?.has("ManageGuild");
+        if (!isAdmin) {
+          await message.reply({ content: "🔒 Only admins can manage the local library whitelist, Master~", ...replyOpts });
+          return;
+        }
+        if (sub === "list") {
+          const { all, env } = localWhitelist.list();
+          if (!all.length) {
+            await message.reply({ content: "📝 Local library is open to everyone (no whitelist set).", ...replyOpts });
+          } else {
+            const lines = all.map((id) => `<@${id}>${env.includes(id) ? " *(env)*" : ""}`);
+            await message.reply({ content: `📝 **Local library whitelist:**\n${lines.join("\n")}`, ...replyOpts });
+          }
+          return;
+        }
+        const mentioned = message.mentions.users.first();
+        const rawId = parts[2]?.replace(/\D/g, "");
+        const targetId = mentioned?.id || (rawId?.length >= 17 ? rawId : null);
+        if (!targetId) {
+          await message.reply({ content: "Usage: `kurumi local whitelist add @user` or `kurumi local whitelist remove @user`", ...replyOpts });
+          return;
+        }
+        if (sub === "add") {
+          localWhitelist.add(targetId);
+          await message.reply({ content: `✅ <@${targetId}> added to local library whitelist, Master~`, ...replyOpts });
+        } else if (sub === "remove") {
+          localWhitelist.remove(targetId);
+          await message.reply({ content: `❌ <@${targetId}> removed from local library whitelist, Master~`, ...replyOpts });
+        } else {
+          await message.reply({ content: "Usage: `kurumi local whitelist add/remove/list @user`", ...replyOpts });
+        }
+        return;
+      }
+
+      // Whitelist check
+      const localLibrary = require("./music/local-library");
+      if (!localWhitelist.isAllowed(uid)) {
+        await message.reply({ content: "🔒 Sorry, only whitelisted users can use the local library, Master~", ...replyOpts });
+        return;
+      }
+      const query = parsed.query || "";
+
+      if (!query.trim()) {
+        const { text } = localLibrary.formatList(20);
+        await message.reply({ content: text, ...replyOpts });
+        return;
+      }
+      const { tracks, playlistName } = await localLibrary.tryResolve(query, uid, message.member?.displayName || message.author.username);
+      if (!tracks.length) {
+        const { text: libText } = localLibrary.formatList(10);
+        await message.reply({ content: `⚠️ No local file matched **"${query}"**, Master~\n\n${libText}`, ...replyOpts });
+        return;
+      }
+      let q = musicQueue.get(gid);
+      if (!q || !q.player) {
+        q = musicQueue.getOrCreate(gid, message.channelId, vc.id);
+        await q.connect();
+      }
+      const count = await q.enqueue(tracks, message);
+      if (count > 1 || playlistName) {
+        await message.reply({ content: `📁 Queued **${count}** local file(s), Master~`, ...replyOpts });
+      } else if (count === 1 && q.current === tracks[0] && q.tracks.length === 0) {
+        // embed already sent
+      } else {
+        await message.reply({ content: `📁 Queued **${tracks[0].title}** from local library, Master~`, ...replyOpts });
+      }
+      return;
+    }
+
     if (cmd === "247") {
       let q = musicQueue.get(gid);
       if (!q || !q.player) {
@@ -740,6 +938,17 @@ async function handleMusicTextCommand(message, parsed, replyOpts) {
 
   // Commands that need an active queue
   const q = musicQueue.get(gid);
+  // locallib works without a queue — handle it early
+  if (cmd === "locallib") {
+    if (!localWhitelist.isAllowed(uid)) {
+      await message.reply({ content: "🔒 Sorry, only whitelisted users can view the local library, Master~", ...replyOpts });
+      return;
+    }
+    const localLibrary = require("./music/local-library");
+    const { text } = localLibrary.formatList(25);
+    await message.reply({ content: text, ...replyOpts });
+    return;
+  }
   // Ensure we have a valid queue AND a player that is actually connected/active
   if (!q || !q.current || !q.player) {
     if (cmd === "queue" || cmd === "nowplaying") {
@@ -904,12 +1113,33 @@ client.on("messageCreate", async (message) => {
   kurumiHandledMessageIds.add(message.id);
   if (kurumiHandledMessageIds.size > 6000) kurumiHandledMessageIds.clear();
 
+  // ── Audio file attachment: download → save → play ──────────────────────
+  // Runs BEFORE text parsing so uploads work without any kurumi prefix
+  if (message.attachments.size > 0) {
+    try {
+      const handled = await handleAudioAttachment(message, musicQueue);
+      if (handled) return;  // attachment handler took care of it
+    } catch (err) {
+      console.error("[music] attachment handler error:", err);
+    }
+  }
+  // ───────────────────────────────────────────────────────────────────────
+
   const content = message.content.trim();
   const uid = message.author.id;
   const gid = message.guild.id;
   const replyOpts = { allowedMentions: { repliedUser: false } };
   const sch = await dailyWordle.getSchedule(message.guild.id);
   const timeLine = formatTimeAmPmVerbose(new Date(), sch?.timezone || DEFAULT_DISPLAY_TIMEZONE);
+
+
+  // ── .fmbot / Scrobble dot-prefix commands (.fm, .wk, .taste, etc.) & jumble guesses ──
+  try {
+    const fmHandled = await fm.handleFmMessage(message);
+    if (fmHandled) return;
+  } catch (err) {
+    console.error("[fm message]", err);
+  }
 
   // EXPLICIT "kurumi" prefix
   const parsed = parseKurumiLine(content);
@@ -1025,6 +1255,131 @@ client.on("messageCreate", async (message) => {
         return;
       }
 
+      /* ── Pinterest image search (kurumi pinterest <query>) ── */
+      if (parsed.type === "pinterest") {
+        try { await message.channel.sendTyping(); } catch (_) {}
+
+        let session;
+        try {
+          session = await pinterest.createSession(parsed.query);
+        } catch (err) {
+          console.warn("[pinterest] session error:", err.message);
+          await message.reply({ content: "Couldn't connect to Pinterest right now, Master~ Try again later.", ...replyOpts });
+          return;
+        }
+
+        // Fetch first page of 12 validated images
+        const first = await pinterest.fetchPage(session, 12);
+        if (!first.images.length) {
+          await message.reply({
+            content: `Couldn't find any Pinterest images for **${parsed.query}**, Master~ Try a different search term.`,
+            ...replyOpts,
+          });
+          return;
+        }
+
+        // Cache of loaded pages: pages[0] = first.images, pages[1] = ...
+        const pages = [first.images];
+        let pageIdx = 0;
+        let canLoadMore = first.hasMore;
+
+        function buildPinEmbed(idx) {
+          const imgs = pages[idx];
+          const offset = idx * 12;
+          const embed = new EmbedBuilder()
+            .setColor(0xe60023)
+            .setTitle(`📌 Pinterest — ${parsed.query}`)
+            .setDescription(
+              imgs.map((img, i) => {
+                const num = offset + i + 1;
+                const link = img.pinUrl ? ` [🔗](${img.pinUrl})` : "";
+                return `**${num}.** [Image](${img.url})${link}`;
+              }).join("\n")
+            )
+            .setFooter({ text: `Page ${idx + 1} • ${imgs.length} images • Use ◀ ▶ to browse` })
+            .setImage(imgs[0]?.url || null)
+            .setThumbnail(imgs.length > 1 ? imgs[1]?.url : null);
+          return embed;
+        }
+
+        // Build buttons
+        const prevBtn = new ButtonBuilder()
+          .setCustomId("pin_prev")
+          .setEmoji("◀")
+          .setStyle(ButtonStyle.Secondary)
+          .setDisabled(true);
+        const nextBtn = new ButtonBuilder()
+          .setCustomId("pin_next")
+          .setEmoji("▶")
+          .setStyle(ButtonStyle.Secondary)
+          .setDisabled(!canLoadMore && pages.length <= 1);
+        const row = new ActionRowBuilder().addComponents(prevBtn, nextBtn);
+
+        const sentMsg = await message.reply({
+          embeds: [buildPinEmbed(0)],
+          components: [row],
+          ...replyOpts,
+        });
+
+        // Button collector — 6 minute timeout
+        const collector = sentMsg.createMessageComponentCollector({
+          componentType: ComponentType.Button,
+          filter: (i) => i.user.id === message.author.id,
+          time: 6 * 60 * 1000,
+        });
+
+        collector.on("collect", async (interaction) => {
+          try {
+            if (interaction.customId === "pin_next") {
+              const nextIdx = pageIdx + 1;
+              // If we don't have this page cached yet, fetch it now
+              if (!pages[nextIdx]) {
+                await interaction.deferUpdate();
+                try { await message.channel.sendTyping(); } catch (_) {}
+                const result = await pinterest.fetchPage(session, 12);
+                if (result.images.length > 0) {
+                  pages[nextIdx] = result.images;
+                  canLoadMore = result.hasMore;
+                } else {
+                  canLoadMore = false;
+                  // No new images — disable next and update
+                  nextBtn.setDisabled(true);
+                  await interaction.editReply({ components: [row] });
+                  return;
+                }
+              }
+              pageIdx = nextIdx;
+            } else if (interaction.customId === "pin_prev") {
+              pageIdx = Math.max(0, pageIdx - 1);
+            }
+
+            // Update button states
+            prevBtn.setDisabled(pageIdx === 0);
+            nextBtn.setDisabled(pageIdx >= pages.length - 1 && !canLoadMore);
+
+            const embed = buildPinEmbed(pageIdx);
+            if (interaction.deferred) {
+              await interaction.editReply({ embeds: [embed], components: [row] });
+            } else {
+              await interaction.update({ embeds: [embed], components: [row] });
+            }
+          } catch (err) {
+            console.warn("[pinterest] button error:", err.message);
+          }
+        });
+
+        collector.on("end", async () => {
+          // Disable all buttons when session expires
+          prevBtn.setDisabled(true);
+          nextBtn.setDisabled(true);
+          try {
+            await sentMsg.edit({ components: [row] });
+          } catch (_) {}
+        });
+
+        return;
+      }
+
       if (parsed.type === "daily") {
         if (parsed.sub === "status") {
           await message.reply({
@@ -1051,7 +1406,8 @@ client.on("messageCreate", async (message) => {
           await handleMusicTextCommand(message, parsed, replyOpts);
         } catch (err) {
           console.error("[music text]", err);
-          await message.reply({ content: "Something went wrong with the music command, Master…", ...replyOpts });
+          const errMsg = String(err?.message || err).slice(0, 150);
+          await message.reply({ content: `Something went wrong with the music command, Master… (${errMsg})`, ...replyOpts });
         }
         return;
       }
@@ -1115,8 +1471,13 @@ client.on("messageCreate", async (message) => {
 });
 
 client.on("interactionCreate", async (interaction) => {
-  // Handle music button clicks
+  // Handle music & FM button clicks (skip Pinterest buttons — they use message-level collectors)
   if (interaction.isButton()) {
+    if (interaction.customId.startsWith("pin_")) return;
+    if (interaction.customId.startsWith("fm:")) {
+      try { await fm.handleFmButton(interaction); } catch (e) { console.error("[fm] button error:", e); }
+      return;
+    }
     try { await handleMusicButton(interaction); } catch (e) { console.error("[music] button error:", e); }
     return;
   }
@@ -1137,6 +1498,12 @@ client.on("interactionCreate", async (interaction) => {
     const handled = await handleMusicInteraction(interaction);
     if (handled) return;
   } catch (e) { console.error("[music] interaction error:", e); }
+
+  // Try FM / scrobbling / import commands
+  try {
+    const handled = await fm.handleFmInteraction(interaction);
+    if (handled) return;
+  } catch (e) { console.error("[fm] interaction error:", e); }
 
   switch (interaction.commandName) {
     case "join":
@@ -1296,28 +1663,30 @@ client.on("interactionCreate", async (interaction) => {
 
 /* ───────────── Voice State Update Event ───────────── */
 client.on("voiceStateUpdate", async (oldState, newState) => {
-  if (oldState.member.id === client.user.id) {
-    console.log(`[music] Bot voice state updated: oldChannel=${oldState.channelId}, newChannel=${newState.channelId}`);
-  }
-  // If the bot itself was disconnected from a voice channel
-  if (oldState.member.id === client.user.id && oldState.channelId && !newState.channelId) {
-    // Wait 5 seconds and verify the bot is still disconnected before cleaning up the queue.
-    // This avoids transient state changes (e.g. handshakes, channel moves, region swaps) from killing the active player.
-    setTimeout(async () => {
-      try {
-        const member = newState.guild.members.me || await newState.guild.members.fetch(client.user.id).catch(() => null);
-        console.log(`[music] Disconnect verification: channelId=${member?.voice?.channelId}`);
-        if (member && !member.voice.channelId) {
-          const q = musicQueue.get(oldState.guild.id);
-          if (q) {
-            console.log(`[music] Bot was disconnected from voice channel in guild ${oldState.guild.id} — cleaning up queue`);
-            await q.disconnect();
-          }
+  const userId = oldState.member?.id ?? newState.member?.id;
+  if (!userId) return;
+
+  // ── Bot's own voice state ──
+  if (userId === client.user.id) {
+    const oldCh = oldState.channelId;
+    const newCh = newState.channelId;
+    console.log(`[music] Bot voice state: oldChannel=${oldCh}, newChannel=${newCh}`);
+
+    // Notify queue manager of the move/drop so it can handle rejoin/resume
+    const q = musicQueue.get(oldState.guild?.id ?? newState.guild?.id);
+    if (q) {
+      q.handleBotVoiceState(oldCh, newCh);
+    } else if (oldCh && !newCh) {
+      // No music queue but bot was dropped — just clean up muted-join connection
+      const gid = oldState.guild?.id;
+      if (gid) {
+        const conn = guildConnections.get(gid);
+        if (conn) {
+          try { conn.destroy(); } catch (_) {}
+          guildConnections.delete(gid);
         }
-      } catch (err) {
-        console.error("[music] Error cleaning up queue on disconnect:", err);
       }
-    }, 5000);
+    }
   }
 });
 
