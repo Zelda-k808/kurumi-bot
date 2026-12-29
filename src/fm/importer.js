@@ -17,7 +17,111 @@ const external = require("./external-accounts");
 const { parseAnyTimestamp } = require("./utils");
 
 const MIN_SPOTIFY_MS = 30_000; // Skip tracks played under 30s (same as Spotify/Last.fm)
+const MIN_APPLE_MS = 20_000;
+const MIN_VALID_UNIX = 946_684_800; // 2000-01-01T00:00:00Z
+const MAX_FUTURE_SKEW_SEC = 300; // allow 5m clock skew
+const MAX_PLAYS_PER_10MIN = 15; // realistic ceiling for genuine plays
+const MAX_SAME_TRACK_PER_DAY = 30; // stops fake overnight crown-sniping dumps
+const MAX_FILE_IMPORTS_PER_DAY = 2; // per-user rate limit on uploaded files
+const SPOTIFY_URI_RE = /^spotify:track:[A-Za-z0-9]{22}$/;
 const MAX_ZIP_ENTRY_BYTES = 80 * 1024 * 1024; // Safety guard
+
+/**
+ * Validate parsed entries to prevent forged/inflated history uploads.
+ * Keeps genuine plays and strips future timestamps, burst-spam, and repeats.
+ */
+function validateAndFilterEntries(entries, source) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const maxAllowedTs = nowSec + MAX_FUTURE_SKEW_SEC;
+
+  // Sort oldest -> newest so burst caps behave deterministically
+  const sorted = [...entries].sort((a, b) => (a.playedAt || 0) - (b.playedAt || 0));
+
+  const kept = [];
+  const bucket10m = new Map();
+  const trackDay = new Map();
+  let rejectedBadTs = 0;
+  let rejectedBurst = 0;
+  let rejectedShort = 0;
+  let rejectedMissingUri = 0;
+
+  let spotifyUriValidCount = 0;
+  let spotifyChecked = 0;
+
+  for (const e of sorted) {
+    const artist = String(e.artist || "").trim();
+    const track = String(e.track || "").trim();
+    const ts = Math.floor(Number(e.playedAt || 0));
+    const msPlayed = Number(e.msPlayed || 0);
+
+    if (!artist || !track || artist.length > 200 || track.length > 200) {
+      rejectedBadTs++;
+      continue;
+    }
+
+    if (ts < MIN_VALID_UNIX || ts > maxAllowedTs) {
+      rejectedBadTs++;
+      continue;
+    }
+
+    if (source === "spotify" && msPlayed > 0 && msPlayed < MIN_SPOTIFY_MS) {
+      rejectedShort++;
+      continue;
+    }
+    if (source === "applemusic" && msPlayed > 0 && msPlayed < MIN_APPLE_MS) {
+      rejectedShort++;
+      continue;
+    }
+
+    if (source === "spotify" && e._extended) {
+      spotifyChecked++;
+      if (e.uri && SPOTIFY_URI_RE.test(e.uri)) spotifyUriValidCount++;
+      else {
+        rejectedMissingUri++;
+        continue;
+      }
+    }
+
+    // Burst cap: max 15 plays in any 10-minute bucket
+    const b10 = Math.floor(ts / 600);
+    const bCount = bucket10m.get(b10) || 0;
+    if (bCount >= MAX_PLAYS_PER_10MIN) {
+      rejectedBurst++;
+      continue;
+    }
+
+    // Same-track daily cap: max 30 plays of one track in one day
+    const dayKey = `${Math.floor(ts / 86400)}|${artist.toLowerCase()}|${track.toLowerCase()}`;
+    const tdCount = trackDay.get(dayKey) || 0;
+    if (tdCount >= MAX_SAME_TRACK_PER_DAY) {
+      rejectedBurst++;
+      continue;
+    }
+
+    bucket10m.set(b10, bCount + 1);
+    trackDay.set(dayKey, tdCount + 1);
+    const { _extended: _drop, ...clean } = e;
+    kept.push(clean);
+  }
+
+  // Reject fabricated Spotify Extended History files lacking real Spotify track URIs
+  if (source === "spotify" && spotifyChecked >= 20 && spotifyUriValidCount / spotifyChecked < 0.6) {
+    throw new Error(
+      "This Spotify file failed authenticity verification (too many rows missing valid `spotify:track:` URIs). Upload the unmodified official export from Spotify Privacy Settings."
+    );
+  }
+
+  return {
+    entries: kept,
+    rejected: rejectedBadTs + rejectedBurst + rejectedShort + rejectedMissingUri,
+    reasons: {
+      badTimestamp: rejectedBadTs,
+      burstSpam: rejectedBurst,
+      tooShort: rejectedShort,
+      missingUri: rejectedMissingUri,
+    },
+  };
+}
 
 /* ───────────── Minimal pure-JS ZIP reader (method 0 & 8) ───────────── */
 
@@ -156,11 +260,18 @@ function parseJsonRecords(text, userId, guildId, hintSource = "auto") {
     // 1. Spotify Extended Streaming History (`master_metadata_track_name`)
     if ("master_metadata_track_name" in it || ("ts" in it && "ms_played" in it)) {
       if (detectedSource === "json" || hintSource === "auto") detectedSource = "spotify";
-      const track = it.master_metadata_track_name || it.trackName;
-      const artist = it.master_metadata_album_artist_name || it.artistName;
+      // Official Extended Streaming History must have Spotify metadata keys
+      const hasOfficialShape =
+        "master_metadata_track_name" in it &&
+        "master_metadata_album_artist_name" in it &&
+        ("spotify_track_uri" in it || "reason_start" in it || "platform" in it || "conn_country" in it);
+      if (!hasOfficialShape) continue;
+
+      const track = it.master_metadata_track_name;
+      const artist = it.master_metadata_album_artist_name;
       const album = it.master_metadata_album_album_name || "";
-      const msPlayed = Number(it.ms_played ?? it.msPlayed ?? 0);
-      const playedAt = parseAnyTimestamp(it.ts || it.endTime);
+      const msPlayed = Number(it.ms_played ?? 0);
+      const playedAt = parseAnyTimestamp(it.ts);
       if (!track || !artist || playedAt <= 0 || msPlayed < MIN_SPOTIFY_MS) continue;
       entries.push({
         userId, guildId,
@@ -168,13 +279,14 @@ function parseJsonRecords(text, userId, guildId, hintSource = "auto") {
         msPlayed,
         playedAt,
         uri: it.spotify_track_uri || null,
-        source: hintSource === "auto" ? "spotify" : hintSource,
+        _extended: true,
+        source: "spotify",
       });
       continue;
     }
 
     // 2. Spotify Account Data basic streaming history (`endTime`, `artistName`, `trackName`, `msPlayed`)
-    if ("artistName" in it && "trackName" in it && "endTime" in it) {
+    if ("artistName" in it && "trackName" in it && "endTime" in it && "msPlayed" in it) {
       if (detectedSource === "json" || hintSource === "auto") detectedSource = "spotify";
       const msPlayed = Number(it.msPlayed || 0);
       const playedAt = parseAnyTimestamp(it.endTime);
@@ -186,62 +298,55 @@ function parseJsonRecords(text, userId, guildId, hintSource = "auto") {
         album: "",
         msPlayed,
         playedAt,
-        source: hintSource === "auto" ? "spotify" : hintSource,
+        source: "spotify",
       });
       continue;
     }
 
-    // 3. Apple Music JSON export
-    if ("Song Name" in it || ("trackDescription" in it && "eventStartTimestamp" in it)) {
+    // 3. Apple Music JSON export (requires official Apple fields)
+    if ("Song Name" in it && "Artist Name" in it && ("Event Start Timestamp" in it || "Event End Timestamp" in it)) {
       if (detectedSource === "json" || hintSource === "auto") detectedSource = "applemusic";
-      const track = it["Song Name"] || it.trackName || "";
-      const artist = it["Artist Name"] || it.artistName || "";
-      const album = it["Container Name"] || it["Album Name"] || it.albumName || "";
-      const msPlayed = Number(it["Play Duration Milliseconds"] || it.playDurationMilliseconds || 0);
-      const playedAt = parseAnyTimestamp(it["Event Start Timestamp"] || it["Event End Timestamp"] || it.eventStartTimestamp || it["Date Played"]);
+      const track = it["Song Name"] || "";
+      const artist = it["Artist Name"] || "";
+      const album = it["Container Name"] || it["Album Name"] || "";
+      const msPlayed = Number(it["Play Duration Milliseconds"] || 0);
+      const playedAt = parseAnyTimestamp(it["Event Start Timestamp"] || it["Event End Timestamp"]);
       if (!track || !artist || playedAt <= 0) continue;
-      if (msPlayed > 0 && msPlayed < 20_000) continue;
+      if (msPlayed > 0 && msPlayed < MIN_APPLE_MS) continue;
       entries.push({
         userId, guildId,
         artist, track, album,
         msPlayed,
         playedAt,
-        source: hintSource === "auto" ? "applemusic" : hintSource,
+        source: "applemusic",
       });
       continue;
     }
 
-    // 4. .fmbot / Last.fm / generic JSON export
-    const artist =
-      typeof it.artist === "string" ? it.artist
-        : (it.artist?.["#text"] || it.artist?.name || it.artistName || it.Artist || it.artist_name || "");
-    const track =
-      it.track?.name || (typeof it.track === "string" ? it.track : "") ||
-      it.trackName || it.name || it.Name || it.Track || it.title || it.track_name || "";
-    const album =
-      typeof it.album === "string" ? it.album
-        : (it.album?.["#text"] || it.album?.name || it.albumName || it.Album || it.album_name || "");
-    const rawTs =
-      it.timePlayed || it.time_played || it.playedAt || it.played_at ||
-      it.timestamp || it.Timestamp || it.date?.uts || it.uts || it.date || it.ts || it.listened_at;
-    const playedAt = parseAnyTimestamp(rawTs);
-    const msPlayed = Number(it.msPlayed || it.ms_played || it.durationMs || it.duration_ms || 0);
-    const loved = it.loved === "1" || it.loved === true || it.loved === 1;
-
-    if (!artist || !track || playedAt <= 0) continue;
-    if (detectedSource === "json" && ("timePlayed" in it || "albumName" in it)) {
-      detectedSource = "fmbot";
+    // 4. Official .fmbot JSON export (strictly requires timePlayed + trackName + artistName)
+    if ("timePlayed" in it && ("trackName" in it || "track" in it) && ("artistName" in it || "artist" in it)) {
+      if (detectedSource === "json" || hintSource === "auto") detectedSource = "fmbot";
+      const artist = typeof it.artist === "string" ? it.artist : (it.artistName || it.artist?.name || "");
+      const track = typeof it.track === "string" ? it.track : (it.trackName || it.track?.name || "");
+      const album = typeof it.album === "string" ? it.album : (it.albumName || it.album?.name || "");
+      const playedAt = parseAnyTimestamp(it.timePlayed);
+      if (!artist || !track || playedAt <= 0) continue;
+      entries.push({
+        userId, guildId,
+        artist: String(artist),
+        track: String(track),
+        album: String(album || ""),
+        playedAt,
+        source: "fmbot",
+      });
+      continue;
     }
-    entries.push({
-      userId, guildId,
-      artist: String(artist),
-      track: String(track),
-      album: String(album || ""),
-      msPlayed,
-      loved,
-      playedAt,
-      source: hintSource === "auto" ? detectedSource : hintSource,
-    });
+  }
+
+  if (!entries.length) {
+    throw new Error(
+      "File does not match an official Spotify, Apple Music, or .fmbot export format. Generic or manually edited JSON files are rejected to prevent fake history."
+    );
   }
 
   return { entries, source: detectedSource };
@@ -260,21 +365,9 @@ function parseCsvRecords(text, userId, guildId, hintSource = "auto") {
   let detectedSource = hintSource === "auto" ? "csv" : hintSource;
 
   if (!hasHeader && rows[0].length >= 4) {
-    // Classic headerless lastfm-to-csv: artist, album, track, date
-    for (const r of rows) {
-      const [artist, album, track, dateStr] = r;
-      const playedAt = parseAnyTimestamp(dateStr);
-      if (!artist || !track || playedAt <= 0) continue;
-      entries.push({
-        userId, guildId,
-        artist: artist.trim(),
-        album: (album || "").trim(),
-        track: track.trim(),
-        playedAt,
-        source: hintSource === "auto" ? "lastfm" : hintSource,
-      });
-    }
-    return { entries, source: hintSource === "auto" ? "lastfm" : hintSource };
+    throw new Error(
+      "Headerless CSV files are not accepted to prevent fake history uploads. Please upload an official Spotify, Apple Music, or .fmbot export, or use `/import lastfm`."
+    );
   }
 
   const col = (...candidates) => {
@@ -292,11 +385,19 @@ function parseCsvRecords(text, userId, guildId, hintSource = "auto") {
   const iDur = col("play duration milliseconds", "ms_played", "msplayed", "duration_ms", "duration");
   const iLoved = col("loved", "favorite", "liked");
 
-  if (rawHeader.some((h) => h.includes("event start timestamp") || h.includes("apple music") || h.includes("play duration milliseconds"))) {
-    if (hintSource === "auto") detectedSource = "applemusic";
-  } else if (rawHeader.some((h) => h.includes("timeplayed") || h.includes("fmbot"))) {
-    if (hintSource === "auto") detectedSource = "fmbot";
+  const isOfficialAppleCsv = rawHeader.some(
+    (h) => h.includes("event start timestamp") || h.includes("play duration milliseconds") || h.includes("event end timestamp")
+  );
+  const isOfficialFmbotCsv = rawHeader.some((h) => h.includes("timeplayed") || h.includes("time played"));
+
+  if (!isOfficialAppleCsv && !isOfficialFmbotCsv) {
+    throw new Error(
+      "CSV does not match an official Apple Music or .fmbot export schema. Upload the unmodified official export (or use `/import lastfm` / `/import listenbrainz` for verified API imports)."
+    );
   }
+
+  if (isOfficialAppleCsv) detectedSource = "applemusic";
+  else if (isOfficialFmbotCsv) detectedSource = "fmbot";
 
   if (iArtist === -1 || iTrack === -1 || iTime === -1) {
     throw new Error(
@@ -332,6 +433,14 @@ function parseCsvRecords(text, userId, guildId, hintSource = "auto") {
  * Import from a Discord attachment Buffer (JSON, CSV, TSV, TXT, or ZIP archive).
  */
 async function importFromBuffer(userId, guildId, buffer, fileName, hintSource = "auto") {
+  // Anti-spam / anti-fake-farming rate limit on file uploads
+  const recentCount = await fmDb.countRecentFileImports(userId, 86400);
+  if (recentCount >= MAX_FILE_IMPORTS_PER_DAY) {
+    throw new Error(
+      `File import limit reached (max **${MAX_FILE_IMPORTS_PER_DAY}** uploads per 24 hours). Verified API sync (\`/import lastfm\`, \`/import listenbrainz\`) has no upload limit.`
+    );
+  }
+
   const lower = String(fileName || "").toLowerCase();
   const importId = await fmDb.createImportLog(userId, hintSource === "auto" ? "file" : hintSource, fileName);
 
@@ -354,7 +463,7 @@ async function importFromBuffer(userId, guildId, buffer, fileName, hintSource = 
         }
       }
       if (!allEntries.length) {
-        throw new Error("ZIP archive contained JSON/CSV files, but no recognizable play history entries.");
+        throw new Error("ZIP archive contained no verified Spotify, Apple Music, or .fmbot play history files.");
       }
     } else {
       const text = buffer.toString("utf8");
@@ -366,16 +475,23 @@ async function importFromBuffer(userId, guildId, buffer, fileName, hintSource = 
       resolvedSource = parsed.source;
     }
 
-    if (!allEntries.length) {
-      await fmDb.finishImportLog(importId, { status: "done", imported: 0, skipped: 0, total: 0 });
-      return { importId, source: resolvedSource, total: 0, imported: 0, skipped: 0 };
+    if (hintSource !== "auto" && resolvedSource !== hintSource) {
+      throw new Error(`Expected a **${hintSource}** export, but this file looks like **${resolvedSource}**.`);
     }
 
-    const { inserted, skipped } = await fmDb.addScrobblesBatch(allEntries);
+    const validated = validateAndFilterEntries(allEntries, resolvedSource);
+    const cleanEntries = validated.entries;
+
+    if (!cleanEntries.length) {
+      await fmDb.finishImportLog(importId, { status: "done", imported: 0, skipped: validated.rejected, total: allEntries.length });
+      return { importId, source: resolvedSource, total: allEntries.length, imported: 0, skipped: 0, rejected: validated.rejected, reasons: validated.reasons };
+    }
+
+    const { inserted, skipped } = await fmDb.addScrobblesBatch(cleanEntries);
     await fmDb.finishImportLog(importId, {
       status: "done",
       imported: inserted,
-      skipped,
+      skipped: skipped + validated.rejected,
       total: allEntries.length,
     });
 
@@ -393,6 +509,8 @@ async function importFromBuffer(userId, guildId, buffer, fileName, hintSource = 
       total: allEntries.length,
       imported: inserted,
       skipped,
+      rejected: validated.rejected,
+      reasons: validated.reasons,
     };
   } catch (err) {
     await fmDb.finishImportLog(importId, { status: "failed", error: String(err.message || err) });
@@ -567,6 +685,7 @@ module.exports = {
   parseCsvRows,
   parseJsonRecords,
   parseCsvRecords,
+  validateAndFilterEntries,
   importFromBuffer,
   importFromLastfm,
   importFromListenBrainz,

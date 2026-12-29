@@ -125,6 +125,10 @@ async function init(libsqlClient) {
   ], "write");
 }
 
+function isInitialized() {
+  return Boolean(client);
+}
+
 function assertClient() {
   if (!client) throw new Error("fmDb not initialized");
   return client;
@@ -208,14 +212,21 @@ async function consumeOAuthState(state, provider) {
     [state, provider]
   );
   if (!row) return null;
-  await run(`DELETE FROM fm_oauth_states WHERE state = ?`, [state]);
-  // Expire states older than 30 minutes
+  // Single-use: delete immediately before validating TTL
+  const del = await run(`DELETE FROM fm_oauth_states WHERE state = ? AND provider = ?`, [state, provider]);
+  if (Number(del.rowsAffected || 0) === 0) return null;
+  // Expire states older than 10 minutes (tighter security for public bot)
   const now = Math.floor(Date.now() / 1000);
-  if (now - Number(row.created_at || 0) > 1800) return null;
+  if (now - Number(row.created_at || 0) > 600) return null;
   return {
     ...row,
     meta: row.meta ? JSON.parse(row.meta) : null,
   };
+}
+
+async function cleanupExpiredOAuthStates() {
+  const cutoff = Math.floor(Date.now() / 1000) - 600;
+  await run(`DELETE FROM fm_oauth_states WHERE created_at < ?`, [cutoff]);
 }
 
 /* ───────────── Scrobbles ───────────── */
@@ -754,6 +765,18 @@ async function getImportLogs(userId, limit = 10) {
   );
 }
 
+async function countRecentFileImports(userId, windowSec = 86400) {
+  const since = Math.floor(Date.now() / 1000) - windowSec;
+  const row = await get(
+    `SELECT COUNT(*) AS c FROM fm_imports
+     WHERE user_id = ? AND created_at >= ?
+       AND source IN ('file', 'spotify', 'applemusic', 'fmbot', 'csv', 'json')
+       AND status IN ('running', 'done')`,
+    [userId, since]
+  );
+  return Number(row?.c || 0);
+}
+
 async function deleteScrobblesBySource(userId, source) {
   const rs = await run(
     `DELETE FROM fm_scrobbles WHERE user_id = ? AND source = ?`,
@@ -825,6 +848,7 @@ async function getPopularEntities(memberIds, kind = "artist", limit = 100) {
 
 module.exports = {
   init,
+  isInitialized,
   ensureFmUser,
   getFmUser,
   getFmUserByLastfm,
@@ -833,6 +857,7 @@ module.exports = {
   getAllLinkedUsers,
   createOAuthState,
   consumeOAuthState,
+  cleanupExpiredOAuthStates,
   addScrobble,
   addScrobblesBatch,
   getRecentScrobbles,
@@ -866,6 +891,7 @@ module.exports = {
   createImportLog,
   finishImportLog,
   getImportLogs,
+  countRecentFileImports,
   deleteScrobblesBySource,
   deleteScrobblesByArtist,
   renameScrobbleArtist,

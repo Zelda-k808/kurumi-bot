@@ -15,6 +15,7 @@ const SCOPES = [
 
 let appToken = null;
 let appTokenExpiresAt = 0;
+let appSearchBlockedUntil = 0;
 
 function getClientId() {
   return (process.env.SPOTIFY_CLIENT_ID || "").trim();
@@ -179,20 +180,46 @@ async function search(query, type = "track", limit = 5, userId = null) {
   if (userId) {
     try { token = await getUserAccessToken(userId); } catch (_) {}
   }
-  if (!token) token = await getAppAccessToken();
+  if (!token) {
+    if (Date.now() < appSearchBlockedUntil) {
+      const err = new Error("Spotify search unavailable (403 — app owner Premium required).");
+      err.status = 403;
+      throw err;
+    }
+    token = await getAppAccessToken();
+  }
 
   const qs = new URLSearchParams({ q: query, type, limit: String(limit) });
   const res = await fetch(`${API_BASE}/search?${qs.toString()}`, {
     headers: { Authorization: `Bearer ${token}` },
   });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error?.message || `Spotify search failed (${res.status})`);
+  const text = await res.text();
+  let data = {};
+  try { data = text ? JSON.parse(text) : {}; } catch (_) {}
+  if (!res.ok) {
+    if (res.status === 403 && /premium/i.test(text)) {
+      appSearchBlockedUntil = Date.now() + 10 * 60 * 1000;
+      console.warn("[spotify] 403: app owner requires Spotify Premium — using MusicBrainz/Wikipedia/iTunes fallback for 10m.");
+    }
+    const err = new Error(data.error?.message || text.slice(0, 180) || `Spotify search failed (${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
 
   if (type === "track") {
     return (data.tracks?.items || []).map((t) => ({
+      id: t.id || null,
       name: t.name,
       artist: (t.artists || []).map((a) => a.name).join(", "),
+      primaryArtist: t.artists?.[0]?.name || "",
+      primaryArtistId: t.artists?.[0]?.id || null,
       album: t.album?.name || "",
+      albumId: t.album?.id || null,
+      releaseDate: t.album?.release_date || "",
+      explicit: !!t.explicit,
+      popularity: Number(t.popularity || 0),
+      trackNumber: Number(t.track_number || 0),
+      discNumber: Number(t.disc_number || 0),
       uri: t.uri,
       url: t.external_urls?.spotify || null,
       durationMs: t.duration_ms || 0,
@@ -201,8 +228,11 @@ async function search(query, type = "track", limit = 5, userId = null) {
   }
   if (type === "album") {
     return (data.albums?.items || []).map((a) => ({
+      id: a.id || null,
       name: a.name,
       artist: (a.artists || []).map((x) => x.name).join(", "),
+      primaryArtistId: a.artists?.[0]?.id || null,
+      albumType: a.album_type || "album",
       uri: a.uri,
       url: a.external_urls?.spotify || null,
       releaseDate: a.release_date || "",
@@ -212,6 +242,7 @@ async function search(query, type = "track", limit = 5, userId = null) {
   }
   if (type === "artist") {
     return (data.artists?.items || []).map((a) => ({
+      id: a.id || null,
       name: a.name,
       uri: a.uri,
       url: a.external_urls?.spotify || null,
@@ -222,6 +253,77 @@ async function search(query, type = "track", limit = 5, userId = null) {
     }));
   }
   return [];
+}
+
+async function getArtistDetails(artistId, userId = null) {
+  if (!artistId || !isConfigured()) return null;
+  let token = null;
+  if (userId) {
+    try { token = await getUserAccessToken(userId); } catch (_) {}
+  }
+  if (!token) token = await getAppAccessToken();
+  const headers = { Authorization: `Bearer ${token}` };
+
+  const [artistRes, topRes] = await Promise.all([
+    fetch(`${API_BASE}/artists/${encodeURIComponent(artistId)}`, { headers }),
+    fetch(`${API_BASE}/artists/${encodeURIComponent(artistId)}/top-tracks?market=US`, { headers }).catch(() => null),
+  ]);
+  if (!artistRes.ok) return null;
+  const a = await artistRes.json().catch(() => null);
+  if (!a) return null;
+  let topTracks = [];
+  if (topRes && topRes.ok) {
+    const td = await topRes.json().catch(() => ({}));
+    topTracks = (td.tracks || []).slice(0, 5).map((t) => ({
+      name: t.name,
+      album: t.album?.name || "",
+      durationMs: t.duration_ms || 0,
+      url: t.external_urls?.spotify || null,
+    }));
+  }
+  return {
+    id: a.id,
+    name: a.name,
+    url: a.external_urls?.spotify || null,
+    genres: a.genres || [],
+    followers: Number(a.followers?.total || 0),
+    popularity: Number(a.popularity || 0),
+    imageUrl: a.images?.[0]?.url || null,
+    topTracks,
+  };
+}
+
+async function getAlbumDetails(albumId, userId = null) {
+  if (!albumId || !isConfigured()) return null;
+  let token = null;
+  if (userId) {
+    try { token = await getUserAccessToken(userId); } catch (_) {}
+  }
+  if (!token) token = await getAppAccessToken();
+  const res = await fetch(`${API_BASE}/albums/${encodeURIComponent(albumId)}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) return null;
+  const a = await res.json().catch(() => null);
+  if (!a) return null;
+  return {
+    id: a.id,
+    name: a.name,
+    artist: (a.artists || []).map((x) => x.name).join(", "),
+    albumType: a.album_type || "album",
+    releaseDate: a.release_date || "",
+    label: a.label || "",
+    popularity: Number(a.popularity || 0),
+    totalTracks: Number(a.total_tracks || 0),
+    url: a.external_urls?.spotify || null,
+    imageUrl: a.images?.[0]?.url || null,
+    tracks: (a.tracks?.items || []).map((t) => ({
+      number: t.track_number || 0,
+      name: t.name,
+      durationMs: t.duration_ms || 0,
+      explicit: !!t.explicit,
+    })),
+  };
 }
 
 /* ───────────── Remote Playback Controls (Spotify Premium) ───────────── */
@@ -240,8 +342,15 @@ async function getCurrentlyPlaying(userId) {
     durationMs: item.duration_ms || 0,
     track: item.name,
     artist: (item.artists || []).map((a) => a.name).join(", "),
+    primaryArtist: item.artists?.[0]?.name || "",
+    primaryArtistId: item.artists?.[0]?.id || null,
     album: item.album?.name || "",
+    albumId: item.album?.id || null,
+    releaseDate: item.album?.release_date || "",
+    explicit: !!item.explicit,
+    popularity: Number(item.popularity || 0),
     uri: item.uri,
+    trackId: item.id || null,
     url: item.external_urls?.spotify || null,
     imageUrl: item.album?.images?.[0]?.url || null,
   };
@@ -305,6 +414,8 @@ module.exports = {
   getUserAccessToken,
   getMe,
   search,
+  getArtistDetails,
+  getAlbumDetails,
   getPlaybackState,
   getCurrentlyPlaying,
   getDevices,

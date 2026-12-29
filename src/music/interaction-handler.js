@@ -577,7 +577,6 @@ const MUSIC_COMMANDS = {
   move: handleMove,
   clear: handleClear,
   filter: handleFilter,
-  lyrics: handleLyrics,
   autoplay: handleAutoplay,
   "247": handle247,
   playlist: handlePlaylist,

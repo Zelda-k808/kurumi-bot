@@ -7,6 +7,7 @@ echo Starting Ollama...
 start "" /B "%LocalAppData%\Programs\Ollama\ollama.exe" serve >nul 2>&1
 timeout /t 3 /nobreak >nul
 
-rem Start Lavalink + bot together (Lavalink starts first, then the bot launches)
-cmd /c "npm run dev"
+rem Start Cloudflare Tunnel + Lavalink + bot together (auto-updates SPOTIFY_REDIRECT_URI in .env)
+node scripts/start-spotify-tunnel.js
+pause
 

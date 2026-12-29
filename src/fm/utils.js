@@ -203,14 +203,16 @@ function parseAnyTimestamp(val) {
 /** Pretty source label. */
 function sourceLabel(src) {
   const labels = {
-    bot: "Kurumi Bot",
+    bot: "Kurumi VC",
+    other_bot: "Other Music Bot",
     lastfm: "Last.fm",
     fmbot: ".fmbot Export",
     spotify: "Spotify Import",
+    spotify_live: "Spotify Live",
     spotify_poll: "Spotify Live",
+    presence: "Discord Presence",
     applemusic: "Apple Music",
     listenbrainz: "ListenBrainz",
-    manual: "Manual",
     csv: "CSV Import",
     json: "JSON Import",
   };

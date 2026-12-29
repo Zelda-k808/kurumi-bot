@@ -155,8 +155,12 @@ function startKeepAliveHttp() {
       return;
     }
 
-    // ── OAuth callbacks (Last.fm & Spotify) ──
-    if (path.startsWith("/oauth/")) {
+    // ── OAuth callbacks (Last.fm & Spotify — including custom SPOTIFY_REDIRECT_URI path) ──
+    let customSpotifyPath = null;
+    if (process.env.SPOTIFY_REDIRECT_URI) {
+      try { customSpotifyPath = new URL(process.env.SPOTIFY_REDIRECT_URI).pathname; } catch (_) {}
+    }
+    if (path.startsWith("/oauth/") || (customSpotifyPath && path === customSpotifyPath)) {
       fm.handleOAuthRequest(req, res, path)
         .then((handled) => {
           if (!handled && !res.headersSent) res.writeHead(404).end();
@@ -173,7 +177,7 @@ function startKeepAliveHttp() {
 
   server.on("error", (err) => {
     if (isDefaultLocalPort && err.code === "EADDRINUSE") {
-      console.warn(`[http] default OAuth port ${port} already in use — set OAUTH_PORT in .env if needed.`);
+      console.error(`[http] ERROR: port ${port} is already in use! Spotify/Last.fm OAuth callbacks will FAIL until you free port ${port} or set OAUTH_PORT in .env.`);
       return;
     }
     console.error("HTTP server error:", err);
@@ -263,14 +267,17 @@ if (!token) {
   process.exit(1);
 }
 
-const client = new Client({
-  intents: [
-    GatewayIntentBits.Guilds,
-    GatewayIntentBits.GuildVoiceStates,
-    GatewayIntentBits.GuildMessages,
-    GatewayIntentBits.MessageContent
-  ]
-});
+const clientIntents = [
+  GatewayIntentBits.Guilds,
+  GatewayIntentBits.GuildVoiceStates,
+  GatewayIntentBits.GuildMessages,
+  GatewayIntentBits.MessageContent,
+];
+if (process.env.USE_PRESENCE_INTENT === "1") {
+  clientIntents.push(GatewayIntentBits.GuildPresences);
+  console.log("[intents] GuildPresences enabled (live Rich Presence scrobbling ON)");
+}
+const client = new Client({ intents: clientIntents });
 
 const commandData = [
   new SlashCommandBuilder()
@@ -1107,7 +1114,15 @@ async function handleMusicTextCommand(message, parsed, replyOpts) {
 }
 
 client.on("messageCreate", async (message) => {
-  if (message.author.bot || !message.guild) return;
+  if (!message.guild) return;
+
+  // ── Other music bots tracker (records songs played via Jockie, Green-bot, FredBoat, etc. in VC) ──
+  if (message.author.bot) {
+    if (client.user && message.author.id !== client.user.id) {
+      fm.onOtherBotMessage(client, message).catch(() => {});
+    }
+    return;
+  }
 
   if (kurumiHandledMessageIds.has(message.id)) return;
   kurumiHandledMessageIds.add(message.id);
@@ -1660,6 +1675,26 @@ client.on("interactionCreate", async (interaction) => {
     default:
   }
 });
+
+/* ───────────── Other music bot embed updates & optional Presence tracking ───────────── */
+client.on("messageUpdate", async (_oldMsg, newMsg) => {
+  try {
+    if (!newMsg?.guild) return;
+    if (newMsg.partial) {
+      newMsg = await newMsg.fetch().catch(() => null);
+      if (!newMsg) return;
+    }
+    if (!newMsg.author?.bot) return;
+    if (client.user && newMsg.author.id === client.user.id) return;
+    fm.onOtherBotMessage(client, newMsg).catch(() => {});
+  } catch (_) {}
+});
+
+if (process.env.USE_PRESENCE_INTENT === "1") {
+  client.on("presenceUpdate", (oldPresence, newPresence) => {
+    fm.handlePresenceUpdate(oldPresence, newPresence).catch(() => {});
+  });
+}
 
 /* ───────────── Voice State Update Event ───────────── */
 client.on("voiceStateUpdate", async (oldState, newState) => {

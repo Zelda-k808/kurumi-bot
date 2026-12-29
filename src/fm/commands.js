@@ -1,4 +1,4 @@
-/* ───────────── FM / Scrobble / Import Slash Command Definitions ───────────── */
+/* ───────────── Clean Focused FM / Scrobble Slash Commands ───────────── */
 
 const { SlashCommandBuilder } = require("discord.js");
 
@@ -14,69 +14,71 @@ const PERIOD_CHOICES = [
 const fmCommands = [
   new SlashCommandBuilder()
     .setName("fm")
-    .setDescription("Show your currently playing or latest scrobbled track.")
-    .addUserOption((o) => o.setName("user").setDescription("Another user to check").setRequired(false)),
+    .setDescription("Show live currently playing song, play counts & quick buttons.")
+    .addUserOption((o) => o.setName("user").setDescription("Check another user").setRequired(false)),
 
   new SlashCommandBuilder()
     .setName("recent")
-    .setDescription("Show recent listening history (with optional search filter).")
-    .addStringOption((o) => o.setName("filter").setDescription("Filter by artist, track, or album").setRequired(false))
+    .setDescription("Show recent recorded listening history.")
     .addUserOption((o) => o.setName("user").setDescription("Another user").setRequired(false))
-    .addIntegerOption((o) => o.setName("limit").setDescription("Number of tracks (1-20)").setMinValue(1).setMaxValue(20).setRequired(false)),
+    .addIntegerOption((o) => o.setName("limit").setDescription("Number of tracks (1-20)").setMinValue(1).setMaxValue(20).setRequired(false))
+    .addStringOption((o) => o.setName("filter").setDescription("Filter by artist, track, or album").setRequired(false)),
 
   new SlashCommandBuilder()
     .setName("profile")
-    .setDescription("Show music profile, scrobble stats, and all connected accounts.")
+    .setDescription("Show music profile, total plays, source breakdown & connected accounts.")
     .addUserOption((o) => o.setName("user").setDescription("Another user").setRequired(false)),
 
   new SlashCommandBuilder()
     .setName("top")
-    .setDescription("Top artists, albums, tracks, overview, and play stats.")
+    .setDescription("View top artists, albums, tracks, or period overview.")
     .addSubcommand((s) =>
-      s.setName("artists").setDescription("Your most-played artists.")
+      s.setName("artists").setDescription("Most-played artists.")
         .addStringOption((o) => o.setName("period").setDescription("Time period").addChoices(...PERIOD_CHOICES).setRequired(false))
         .addUserOption((o) => o.setName("user").setDescription("Another user").setRequired(false))
         .addIntegerOption((o) => o.setName("limit").setDescription("Count (1-25)").setMinValue(1).setMaxValue(25).setRequired(false))
     )
     .addSubcommand((s) =>
-      s.setName("albums").setDescription("Your most-played albums.")
+      s.setName("albums").setDescription("Most-played albums.")
         .addStringOption((o) => o.setName("period").setDescription("Time period").addChoices(...PERIOD_CHOICES).setRequired(false))
         .addStringOption((o) => o.setName("artist").setDescription("Filter to one artist").setRequired(false))
         .addUserOption((o) => o.setName("user").setDescription("Another user").setRequired(false))
     )
     .addSubcommand((s) =>
-      s.setName("tracks").setDescription("Your most-played tracks.")
+      s.setName("tracks").setDescription("Most-played tracks.")
         .addStringOption((o) => o.setName("period").setDescription("Time period").addChoices(...PERIOD_CHOICES).setRequired(false))
         .addStringOption((o) => o.setName("artist").setDescription("Filter to one artist").setRequired(false))
         .addUserOption((o) => o.setName("user").setDescription("Another user").setRequired(false))
     )
     .addSubcommand((s) =>
-      s.setName("overview").setDescription("Summary overview of your listening activity.")
+      s.setName("overview").setDescription("Summary overview of listening activity.")
         .addStringOption((o) => o.setName("period").setDescription("Time period").addChoices(...PERIOD_CHOICES).setRequired(false))
-        .addUserOption((o) => o.setName("user").setDescription("Another user").setRequired(false))
-    )
-    .addSubcommand((s) =>
-      s.setName("plays").setDescription("Total plays & breakdown by source.")
         .addUserOption((o) => o.setName("user").setDescription("Another user").setRequired(false))
     ),
 
   new SlashCommandBuilder()
     .setName("artist")
-    .setDescription("Show artist stats, discovery date, crown, and top tracks.")
-    .addStringOption((o) => o.setName("name").setDescription("Artist name (empty = current track)").setRequired(false))
+    .setDescription("Show full singer details, bio, genres, top tracks & your play count.")
+    .addStringOption((o) => o.setName("name").setDescription("Artist name (empty = current song)").setRequired(false))
     .addUserOption((o) => o.setName("user").setDescription("Another user").setRequired(false)),
 
   new SlashCommandBuilder()
     .setName("album")
-    .setDescription("Show album stats and most-played tracks.")
-    .addStringOption((o) => o.setName("query").setDescription("Album or 'Artist | Album'").setRequired(false))
+    .setDescription("Show album details, release date, tracklist & your play count.")
+    .addStringOption((o) => o.setName("query").setDescription("Album or 'Artist | Album' (empty = current)").setRequired(false))
     .addUserOption((o) => o.setName("user").setDescription("Another user").setRequired(false)),
 
   new SlashCommandBuilder()
     .setName("track")
-    .setDescription("Show track stats and loved status.")
-    .addStringOption((o) => o.setName("query").setDescription("Track or 'Artist | Track'").setRequired(false))
+    .setDescription("Show full song details, album, duration, release date & your play count.")
+    .addStringOption((o) => o.setName("query").setDescription("Track or 'Artist | Track' (empty = current)").setRequired(false))
     .addUserOption((o) => o.setName("user").setDescription("Another user").setRequired(false)),
+
+  new SlashCommandBuilder()
+    .setName("lyrics")
+    .setDescription("Show song lyrics for the live VC/Spotify track or any search.")
+    .addStringOption((o) => o.setName("query").setDescription("Song name (empty = live playing song)").setRequired(false))
+    .addUserOption((o) => o.setName("user").setDescription("Use another user's live song").setRequired(false)),
 
   new SlashCommandBuilder()
     .setName("whoknows")
@@ -120,220 +122,99 @@ const fmCommands = [
     .addStringOption((o) => o.setName("period").setDescription("Time period").addChoices(...PERIOD_CHOICES).setRequired(false)),
 
   new SlashCommandBuilder()
-    .setName("friends")
-    .setDescription("Manage your music friends list.")
-    .addSubcommand((s) => s.setName("list").setDescription("Show your friends."))
+    .setName("connect")
+    .setDescription("Privately connect or manage your Spotify, Last.fm & ListenBrainz accounts.")
     .addSubcommand((s) =>
-      s.setName("add").setDescription("Add a Discord friend or Last.fm username.")
-        .addUserOption((o) => o.setName("user").setDescription("Discord user").setRequired(false))
-        .addStringOption((o) => o.setName("lastfm").setDescription("Last.fm username").setRequired(false))
+      s.setName("spotify").setDescription("Get a private link to connect your Spotify account (live scrobbling ON).")
     )
     .addSubcommand((s) =>
-      s.setName("remove").setDescription("Remove a friend.")
-        .addStringOption((o) => o.setName("target").setDescription("Username or Discord user ID").setRequired(true))
-    ),
-
-  new SlashCommandBuilder()
-    .setName("scrobble")
-    .setDescription("Scrobble tracks, love/unlove, configure auto-scrobbling & display mode.")
-    .addSubcommand((s) =>
-      s.setName("track").setDescription("Manually scrobble a track.")
-        .addStringOption((o) => o.setName("artist").setDescription("Artist name").setRequired(true))
-        .addStringOption((o) => o.setName("title").setDescription("Track title").setRequired(true))
-        .addStringOption((o) => o.setName("album").setDescription("Album name").setRequired(false))
+      s.setName("lastfm").setDescription("Connect your Last.fm account privately.")
+        .addStringOption((o) => o.setName("username").setDescription("Last.fm username (empty = private OAuth link)").setRequired(false))
     )
     .addSubcommand((s) =>
-      s.setName("love").setDescription("Love the current or specified track.")
-        .addStringOption((o) => o.setName("query").setDescription("Optional 'Artist | Track'").setRequired(false))
-    )
-    .addSubcommand((s) =>
-      s.setName("unlove").setDescription("Remove love from the current or specified track.")
-        .addStringOption((o) => o.setName("query").setDescription("Optional 'Artist | Track'").setRequired(false))
-    )
-    .addSubcommand((s) =>
-      s.setName("botscrobbling").setDescription("Toggle auto-scrobbling tracks played by Kurumi in VC.")
-        .addBooleanOption((o) => o.setName("enabled").setDescription("Enable or disable").setRequired(false))
-    )
-    .addSubcommand((s) =>
-      s.setName("mode").setDescription("Customize how your /fm response looks.")
-        .addStringOption((o) =>
-          o.setName("style").setDescription("Display style").setRequired(true).addChoices(
-            { name: "Embed (full)", value: "embed" },
-            { name: "Embed (mini)", value: "embedmini" },
-            { name: "Text (compact)", value: "text" },
-            { name: "Text (full stats)", value: "textfull" }
-          )
-        )
-    )
-    .addSubcommand((s) =>
-      s.setName("search").setDescription("Search your stored scrobble library.")
-        .addStringOption((o) => o.setName("query").setDescription("Search term").setRequired(true))
-    ),
-
-  new SlashCommandBuilder()
-    .setName("fmaccount")
-    .setDescription("Connect Last.fm, Spotify, Apple Music, ListenBrainz & Discogs accounts.")
-    .addSubcommand((s) =>
-      s.setName("status").setDescription("View all your connected music accounts.")
-    )
-    .addSubcommand((s) =>
-      s.setName("lastfm").setDescription("Connect your Last.fm account (username for read, or OAuth for scrobbling).")
-        .addStringOption((o) => o.setName("username").setDescription("Your Last.fm username (leave empty for OAuth scrobble login)").setRequired(false))
-    )
-    .addSubcommand((s) =>
-      s.setName("spotify").setDescription("Connect your Spotify account for Remote & live sync.")
-    )
-    .addSubcommand((s) =>
-      s.setName("applemusic").setDescription("Instructions & link note for Apple Music history import.")
-        .addStringOption((o) => o.setName("label").setDescription("Optional label (e.g. 'My iPhone Apple Music')").setRequired(false))
-    )
-    .addSubcommand((s) =>
-      s.setName("listenbrainz").setDescription("Connect ListenBrainz (scrobble & import).")
+      s.setName("listenbrainz").setDescription("Connect ListenBrainz for verified history sync.")
         .addStringOption((o) => o.setName("username").setDescription("ListenBrainz username").setRequired(true))
         .addStringOption((o) => o.setName("token").setDescription("Optional user token for scrobble forwarding").setRequired(false))
     )
     .addSubcommand((s) =>
-      s.setName("discogs").setDescription("Connect your Discogs vinyl/CD collection.")
-        .addStringOption((o) => o.setName("username").setDescription("Discogs username").setRequired(true))
+      s.setName("autoscrobble").setDescription("Toggle auto-recording songs played in VC (Kurumi & other music bots).")
+        .addBooleanOption((o) => o.setName("enabled").setDescription("Enable or disable").setRequired(false))
+    )
+    .addSubcommand((s) =>
+      s.setName("status").setDescription("View your connected accounts privately.")
     )
     .addSubcommand((s) =>
       s.setName("logout").setDescription("Disconnect a linked music account.")
         .addStringOption((o) =>
           o.setName("service").setDescription("Which service to disconnect").setRequired(true).addChoices(
-            { name: "Last.fm", value: "lastfm" },
             { name: "Spotify", value: "spotify" },
-            { name: "Apple Music", value: "applemusic" },
+            { name: "Last.fm", value: "lastfm" },
             { name: "ListenBrainz", value: "listenbrainz" },
-            { name: "Discogs", value: "discogs" },
             { name: "All Accounts", value: "all" }
           )
         )
     ),
 
   new SlashCommandBuilder()
-    .setName("import")
-    .setDescription("Import your previous scrobble history from Last.fm, .fmbot, Spotify, or Apple Music.")
+    .setName("remote")
+    .setDescription("Control playback on your connected Spotify account (Premium).")
+    .addSubcommand((s) => s.setName("panel").setDescription("Open interactive Spotify Remote control panel."))
     .addSubcommand((s) =>
-      s.setName("lastfm").setDescription("Import your entire Last.fm scrobble history directly via API.")
-        .addStringOption((o) => o.setName("username").setDescription("Last.fm username (empty = linked account)").setRequired(false))
-        .addIntegerOption((o) => o.setName("max_pages").setDescription("Max pages of 200 plays (default 50 = 10k plays)").setMinValue(1).setMaxValue(250).setRequired(false))
+      s.setName("play").setDescription("Play or resume on Spotify.")
+        .addStringOption((o) => o.setName("query").setDescription("Song name or empty to resume").setRequired(false))
     )
-    .addSubcommand((s) =>
-      s.setName("sync").setDescription("Quickly sync new scrobbles from your linked Last.fm account.")
-    )
-    .addSubcommand((s) =>
-      s.setName("listenbrainz").setDescription("Import listening history from ListenBrainz.")
-        .addStringOption((o) => o.setName("username").setDescription("ListenBrainz username (empty = linked)").setRequired(false))
-    )
-    .addSubcommand((s) =>
-      s.setName("fmbot").setDescription("Upload a .fmbot JSON or CSV export file.")
-        .addAttachmentOption((o) => o.setName("file").setDescription(".fmbot export (.json, .csv, or .zip)").setRequired(true))
-    )
-    .addSubcommand((s) =>
-      s.setName("spotify").setDescription("Upload Spotify Extended Streaming History (.json or .zip).")
-        .addAttachmentOption((o) => o.setName("file").setDescription("Streaming_History_Audio_*.json or .zip").setRequired(true))
-    )
-    .addSubcommand((s) =>
-      s.setName("applemusic").setDescription("Upload Apple Music Play Activity (.csv, .json, or .zip).")
-        .addAttachmentOption((o) => o.setName("file").setDescription("Apple Music export file").setRequired(true))
-    )
-    .addSubcommand((s) =>
-      s.setName("file").setDescription("Auto-detect and import any scrobble history file (.json/.csv/.zip).")
-        .addAttachmentOption((o) => o.setName("file").setDescription("History file").setRequired(true))
-    )
-    .addSubcommand((s) =>
-      s.setName("debug").setDescription("Inspect stored scrobble counts by source and import logs.")
-    )
-    .addSubcommand((s) =>
-      s.setName("modify").setDescription("Delete imported plays by source/artist, or rename an artist.")
-        .addStringOption((o) =>
-          o.setName("action").setDescription("What to modify").setRequired(true).addChoices(
-            { name: "Delete by source", value: "delete_source" },
-            { name: "Delete by artist", value: "delete_artist" },
-            { name: "Rename artist", value: "rename_artist" },
-            { name: "Delete ALL my stored scrobbles", value: "wipe_all" }
-          )
-        )
-        .addStringOption((o) => o.setName("value").setDescription("Source key (lastfm/fmbot/spotify/applemusic/bot/manual) or artist name").setRequired(false))
-        .addStringOption((o) => o.setName("new_value").setDescription("New artist name (for rename_artist)").setRequired(false))
-    ),
-
-  new SlashCommandBuilder()
-    .setName("spotify")
-    .setDescription("Spotify Remote playback controls & link lookups.")
-    .addSubcommand((s) => s.setName("remote").setDescription("Open interactive Spotify Remote control panel."))
-    .addSubcommand((s) =>
-      s.setName("play").setDescription("Play or resume on your Spotify account (Premium).")
-        .addStringOption((o) => o.setName("query").setDescription("Song name or Spotify URI (empty = resume)").setRequired(false))
-    )
-    .addSubcommand((s) => s.setName("pause").setDescription("Pause your Spotify playback."))
+    .addSubcommand((s) => s.setName("pause").setDescription("Pause Spotify playback."))
     .addSubcommand((s) => s.setName("skip").setDescription("Skip to next track on Spotify."))
     .addSubcommand((s) => s.setName("previous").setDescription("Previous track on Spotify."))
     .addSubcommand((s) =>
       s.setName("queue").setDescription("Add a song to your Spotify queue.")
-        .addStringOption((o) => o.setName("query").setDescription("Song name or Spotify URI").setRequired(true))
-    )
-    .addSubcommand((s) => s.setName("devices").setDescription("Show your active Spotify devices."))
-    .addSubcommand((s) =>
-      s.setName("poll").setDescription("Toggle automatic Spotify recently-played scrobbling.")
-        .addBooleanOption((o) => o.setName("enabled").setDescription("Enable or disable").setRequired(false))
-    )
-    .addSubcommand((s) =>
-      s.setName("track").setDescription("Get a Spotify track link.")
-        .addStringOption((o) => o.setName("query").setDescription("Track name (empty = current)").setRequired(false))
-    )
-    .addSubcommand((s) =>
-      s.setName("album").setDescription("Get a Spotify album link.")
-        .addStringOption((o) => o.setName("query").setDescription("Album name").setRequired(true))
-    )
-    .addSubcommand((s) =>
-      s.setName("artist").setDescription("Get a Spotify artist link.")
-        .addStringOption((o) => o.setName("query").setDescription("Artist name").setRequired(true))
+        .addStringOption((o) => o.setName("query").setDescription("Song name").setRequired(true))
     ),
 
   new SlashCommandBuilder()
-    .setName("fmstats")
-    .setDescription("Discovery, receipts, iceberg, streaks, gaps, genres, featured & games.")
+    .setName("import")
+    .setDescription("Import verified history from Last.fm, ListenBrainz, Spotify, Apple Music, or .fmbot.")
     .addSubcommand((s) =>
-      s.setName("receipt").setDescription("Generate a music listening receipt.")
-        .addStringOption((o) => o.setName("period").setDescription("Time period").addChoices(...PERIOD_CHOICES).setRequired(false))
-    )
-    .addSubcommand((s) => s.setName("iceberg").setDescription("Show your artist popularity iceberg."))
-    .addSubcommand((s) =>
-      s.setName("discoveries").setDescription("Show newly discovered artists.")
-        .addStringOption((o) => o.setName("period").setDescription("Time period").addChoices(...PERIOD_CHOICES).setRequired(false))
+      s.setName("lastfm").setDescription("Import verified history directly from Last.fm API.")
+        .addStringOption((o) => o.setName("username").setDescription("Last.fm username (empty = linked)").setRequired(false))
+        .addIntegerOption((o) => o.setName("max_pages").setDescription("Max pages of 200 plays (default 50)").setMinValue(1).setMaxValue(250).setRequired(false))
     )
     .addSubcommand((s) =>
-      s.setName("discoverydate").setDescription("Find when you first heard an artist.")
-        .addStringOption((o) => o.setName("artist").setDescription("Artist name (empty = current)").setRequired(false))
-    )
-    .addSubcommand((s) => s.setName("streaks").setDescription("Show your current and longest listening streaks."))
-    .addSubcommand((s) =>
-      s.setName("gaps").setDescription("Find longest gaps between listens.")
-        .addStringOption((o) => o.setName("artist").setDescription("Optional artist name").setRequired(false))
+      s.setName("sync").setDescription("Quickly sync new plays from your linked Last.fm account.")
     )
     .addSubcommand((s) =>
-      s.setName("genre").setDescription("View top genres across your listening history.")
-        .addStringOption((o) => o.setName("name").setDescription("Specific genre to check").setRequired(false))
-    )
-    .addSubcommand((s) => s.setName("featured").setDescription("Show a featured listener pick from the server."))
-    .addSubcommand((s) => s.setName("featuredlog").setDescription("Previous featured listeners."))
-    .addSubcommand((s) =>
-      s.setName("jumble").setDescription("Play a scrambled artist/track/album guessing game!")
-        .addStringOption((o) => o.setName("kind").setDescription("What to scramble").addChoices(
-          { name: "Artist", value: "artist" },
-          { name: "Track", value: "track" },
-          { name: "Album", value: "album" }
-        ).setRequired(false))
+      s.setName("listenbrainz").setDescription("Import verified history from ListenBrainz API.")
+        .addStringOption((o) => o.setName("username").setDescription("ListenBrainz username (empty = linked)").setRequired(false))
     )
     .addSubcommand((s) =>
-      s.setName("discogs").setDescription("View a user's Discogs vinyl/CD collection.")
-        .addStringOption((o) => o.setName("username").setDescription("Discogs username (empty = linked)").setRequired(false))
+      s.setName("spotify").setDescription("Upload official Spotify Streaming History (.json or .zip, validated).")
+        .addAttachmentOption((o) => o.setName("file").setDescription("Official Streaming_History_Audio_*.json or .zip").setRequired(true))
+    )
+    .addSubcommand((s) =>
+      s.setName("applemusic").setDescription("Upload official Apple Music Play Activity (.csv, .json, or .zip).")
+        .addAttachmentOption((o) => o.setName("file").setDescription("Official Apple Music export file").setRequired(true))
+    )
+    .addSubcommand((s) =>
+      s.setName("fmbot").setDescription("Upload official .fmbot export (.json or .csv).")
+        .addAttachmentOption((o) => o.setName("file").setDescription("Official .fmbot export file").setRequired(true))
+    )
+    .addSubcommand((s) =>
+      s.setName("status").setDescription("View stored play counts by source and import logs.")
+    )
+    .addSubcommand((s) =>
+      s.setName("delete").setDescription("Delete imported history by source or wipe all stored plays.")
+        .addStringOption((o) =>
+          o.setName("source").setDescription("Which source to delete").setRequired(true).addChoices(
+            { name: "Spotify Import (file)", value: "spotify" },
+            { name: "Apple Music Import (file)", value: "applemusic" },
+            { name: ".fmbot Import (file)", value: "fmbot" },
+            { name: "Last.fm Import", value: "lastfm" },
+            { name: "ListenBrainz Import", value: "listenbrainz" },
+            { name: "Other Music Bots", value: "other_bot" },
+            { name: "ALL my stored history", value: "wipe_all" }
+          )
+        )
     ),
-
-  new SlashCommandBuilder()
-    .setName("fmhelp")
-    .setDescription("Interactive help guide for all .fmbot / scrobbling / import commands."),
 ];
 
 const fmCommandData = fmCommands.map((c) => c.toJSON());

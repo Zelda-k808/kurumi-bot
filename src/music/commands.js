@@ -94,13 +94,6 @@ const musicCommands = [
     ),
 
   new SlashCommandBuilder()
-    .setName("lyrics")
-    .setDescription("Show lyrics for the current or a specific track.")
-    .addStringOption((o) =>
-      o.setName("query").setDescription("Song name (leave empty for current track)").setRequired(false)
-    ),
-
-  new SlashCommandBuilder()
     .setName("autoplay")
     .setDescription("Toggle autoplay — queue similar tracks when the queue ends."),
 

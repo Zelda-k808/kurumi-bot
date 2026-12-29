@@ -21,7 +21,7 @@ const KURUMI_HELP =
   "`kurumi np` · `kurumi queue` · `kurumi volume <0-100>` · `kurumi shuffle` · `kurumi loop`\n" +
   "`kurumi filter <name>` · `kurumi lyrics` · `kurumi playlist save/load/list/delete <name>`\n" +
   "**Local PC music:** `kurumi local <filename>` · `kurumi locallib` — play or list files from your PC library\n" +
-  "**Scrobble / .fmbot (`kuru` prefix):** `kuru fm` · `kuru recent` · `kuru wk` · `kuru taste` · `kuru crowns` · `/import` · `/fmaccount` · `/fmhelp`\n" +
+  "**Scrobble / .fmbot (`kuru` prefix):** `kuru fm` · `kuru recent` · `kuru artist` · `kuru track` · `kuru lyrics` · `kuru wk` · `kuru taste` · `kuru connect` *(DM)* · `/import`\n" +
   "chat: **`kurumi hi`** etc. · `kurumi help` — this list";
 
 
